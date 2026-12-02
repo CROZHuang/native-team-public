@@ -558,7 +558,10 @@ def main():
                 else:
                     print(f"Target: {chosen['spec']} (local source; not CI-verified)")
                 if chosen["status"] == "diverged":
-                    print("The public history was rewritten since this installation; the target replaces it.")
+                    print(
+                        "The installed commit and the target are on different lines of history "
+                        "(after a history rewrite, or a pin from another branch); the target replaces it."
+                    )
                 elif chosen["status"] == "behind":
                     print("The target is older than this installation.")
                 print("", flush=True)

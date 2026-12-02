@@ -67,7 +67,8 @@ native-team update
 every platform. Teams, tasks, messages and quota readings stay in the state directory,
 which the update does not replace. Before reinstalling, it saves a verified copy of the
 ledger in `backups/before-update-…` inside that directory. The new version then runs
-its own `migrate`. `--check` lists the commits it would install and changes nothing.
+its own `migrate`. `--check` shows the installed version and the target, lists the
+commit titles in between when the installed commit is known, and changes nothing.
 `--ref <commit>` installs a specific commit that passed the workflow, including an
 older one. `--from <directory or archive>` installs a local source without that check.
 Put `--state PATH` before the subcommand when you use a custom state directory.
@@ -80,9 +81,11 @@ Conversations started afterwards use the new version. A development install made
 
 On Windows, run the update through Python: `.\.venv\Scripts\python -m native_team update`.
 An update started from `native-team.exe` cannot replace its own launcher, so it stops and
-prints this command. Conversations, the workbench and the monitor can keep running from
-`native-team.exe` during the update. `python -m native_team` accepts every other command
-as well.
+prints this command. Conversations, the workbench and the monitor can usually keep
+running during the update. If pip reports a file in use, for example because the
+environment is on a different drive from `%TEMP%` or a dependency with compiled code
+changes, close them and run the update again. `python -m native_team` accepts every
+other command as well.
 
 ## Connect conversations
 

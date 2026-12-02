@@ -3,12 +3,15 @@
 from contextlib import closing
 from importlib import metadata
 import os
+import shlex
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
+import urllib.error
 
 from native_team import updater
 from native_team.schema import migrate
@@ -18,8 +21,9 @@ REPO = "owner/native-team-public"
 OLD, NEW, ORPHAN, PIN = ("1" * 40), ("2" * 40), ("3" * 40), ("4" * 40)
 
 
-def run_of(sha, repo=REPO, conclusion="success", created="2026-12-01T00:00:00Z"):
+def run_of(sha, repo=REPO, conclusion="success", created="2026-12-01T00:00:00Z", event="push"):
     return {
+        "event": event,
         "head_sha": sha,
         "conclusion": conclusion,
         "created_at": created,
@@ -28,8 +32,9 @@ def run_of(sha, repo=REPO, conclusion="success", created="2026-12-01T00:00:00Z")
 
 
 class FakeRemote:
-    def __init__(self, runs, main, compare_status="ahead"):
+    def __init__(self, runs, main, compare_status="ahead", compare_error=None):
         self.runs, self.main, self.compare_status = runs, main, compare_status
+        self.compare_error = compare_error
         self.urls = []
 
     def __call__(self, url):
@@ -42,6 +47,8 @@ class FakeRemote:
         if "/commits?sha=main" in url:
             return [{"sha": sha} for sha in self.main]
         if "/compare/" in url:
+            if self.compare_error:
+                raise urllib.error.HTTPError(url, self.compare_error, "error", {}, None)
             return {"status": self.compare_status, "commits": [{"commit": {"message": "Add a thing\n\nbody"}}]}
         raise AssertionError(url)
 
@@ -215,6 +222,22 @@ class TargetTest(unittest.TestCase):
         self.assertTrue(ahead["lock_url"].endswith(f"/{NEW}/requirements.lock"))
 
 
+class TargetEdgeTest(unittest.TestCase):
+    def test_pull_request_runs_do_not_verify_a_pin_and_case_is_ignored(self):
+        remote = FakeRemote([run_of(PIN, event="pull_request")], [NEW])
+        with self.assertRaisesRegex(updater.UpdateError, "no successful"):
+            updater.verified_commit(REPO, PIN, remote)
+        mixed = "ab" * 20
+        self.assertEqual(updater.verified_commit(REPO, mixed.upper(), FakeRemote([run_of(mixed)], [NEW])), mixed)
+
+    def test_only_an_unknown_installed_commit_skips_the_order_check(self):
+        info = installed(OLD)
+        gone = updater.plan(repository=REPO, fetch=FakeRemote([run_of(NEW)], [NEW], compare_error=404), info=info)
+        self.assertEqual(gone["status"], "unknown")
+        with self.assertRaisesRegex(updater.UpdateError, "403.*nothing was changed"):
+            updater.plan(repository=REPO, fetch=FakeRemote([run_of(NEW)], [NEW], compare_error=403), info=info)
+
+
 class ApplyTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -247,8 +270,10 @@ class ApplyTest(unittest.TestCase):
     def apply(self, chosen, **options):
         lines = []
         options.setdefault("run", Recorder())
+        options.setdefault("windows", False)
         options.setdefault("download", lambda url, path: Path(path).write_text("mcp==1.30.0\n"))
-        updater.apply(self.state, chosen, python="py", program=self.program, say=lines.append, **options)
+        state = options.pop("state", self.state)
+        updater.apply(state, chosen, python="py", program=self.program, say=lines.append, **options)
         return options["run"], lines
 
     def backups(self):
@@ -256,13 +281,27 @@ class ApplyTest(unittest.TestCase):
 
     def test_update_backs_up_then_installs_then_migrates_with_the_new_program(self):
         rows = self.seeded()
-        run, lines = self.apply(self.chosen())
-        installs = [c for c in run.commands if c[1:4] == ["-m", "pip", "install"]]
-        self.assertEqual(len(installs), 2)
+        recorder, steps = Recorder(), []
+
+        def run(command, check=False, **options):
+            steps.append((" ".join(map(str, command)), bool(self.backups()), options.get("cwd")))
+            return recorder(command, check=check, **options)
+
+        _, lines = self.apply(self.chosen(), run=run)
+        kinds = [
+            "pip-check" if "pip --version" in text else "install" if "pip install" in text
+            else "migrate" if text.endswith(" migrate") else text
+            for text, _, _ in steps
+        ]
+        self.assertEqual(kinds, ["pip-check", "install", "install", "migrate"])
+        self.assertEqual([backed for _, backed, _ in steps], [False, True, True, True])
+        installs = [c for c in recorder.commands if c[1:4] == ["-m", "pip", "install"]]
         self.assertIn("-c", installs[0])
         self.assertIn("--force-reinstall", installs[1])
         self.assertIn("--no-deps", installs[1])
-        self.assertTrue(any(c[0] == str(self.program) and c[-1] == "migrate" for c in run.commands))
+        migrate_command = recorder.commands[-1]
+        self.assertEqual(migrate_command[:3], ["py", "-m", "native_team"])
+        self.assertEqual(steps[-1][2], self.state)
         backups = self.backups()
         self.assertEqual(len(backups), 1)
         with closing(sqlite3.connect(backups[0])) as db:
@@ -290,16 +329,50 @@ class ApplyTest(unittest.TestCase):
         self.assertFalse(any(c[-1] == "migrate" for c in run.commands))
         self.assertEqual(ledger_rows(self.state), rows)
 
-    def test_migrate_failure_names_the_backup_and_the_way_back(self):
+    def test_migrate_failure_names_the_backup_a_retry_and_the_way_back(self):
         self.seeded()
         with self.assertRaises(updater.UpdateError) as caught:
             self.apply(self.chosen(), run=Recorder(fail=("migrate",)))
         message = str(caught.exception)
         self.assertIn(str(self.backups()[0]), message)
-        self.assertIn(f"native-team update --ref {OLD}", message)
+        self.assertIn(shlex.join(["py", "-m", "native_team", "--state", str(self.state), "migrate"]), message)
+        self.assertIn(shlex.join([str(self.program), "--state", str(self.state), "update", "--ref", OLD]), message)
+        with self.assertRaises(updater.UpdateError) as caught:
+            self.apply(self.chosen(), run=Recorder(fail=("migrate",)), windows=True)
+        windows_back = subprocess.list2cmdline(["py", "-m", "native_team", "--state", str(self.state), "update", "--ref", OLD])
+        self.assertIn(windows_back, str(caught.exception))
+
+    def test_migrate_that_cannot_start_still_names_the_backup(self):
+        self.seeded()
+        recorder = Recorder()
+
+        def run(command, check=False, **options):
+            if command[-1] == "migrate":
+                raise FileNotFoundError(2, "No such file")
+            return recorder(command, check=check, **options)
+
+        with self.assertRaisesRegex(updater.UpdateError, "copy taken before the update"):
+            self.apply(self.chosen(), run=run)
+
+    def test_tilde_state_is_expanded_like_every_other_command(self):
+        self.seeded()
+        run = Recorder()
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root)}):
+            self.apply(self.chosen(), run=run, state="~/state")
+        self.assertEqual(len(self.backups()), 1)
+        self.assertEqual(run.commands[-1][-3:], ["--state", str(self.state), "migrate"])
+
+    def test_missing_pip_stops_before_the_backup(self):
+        self.seeded()
+        run = Recorder(fail=("pip --version",))
+        with self.assertRaisesRegex(updater.UpdateError, "pip is not available.*nothing was changed"):
+            self.apply(self.chosen(), run=run)
+        self.assertEqual(self.backups(), [])
+        self.assertFalse(any("install" in c for c in run.commands))
 
     def test_no_ledger_means_no_backup_and_no_new_ledger(self):
         run, lines = self.apply(self.chosen())
+        self.assertEqual(sum(c[1:4] == ["-m", "pip", "install"] for c in run.commands), 2)
         self.assertFalse((self.state / "team.sqlite3").exists())
         self.assertFalse(any(c[-1] == "migrate" for c in run.commands))
         self.assertTrue(any("nothing to migrate" in line for line in lines))
@@ -329,7 +402,17 @@ class ApplyTest(unittest.TestCase):
 
     def test_free_windows_launcher_is_probed_and_left_in_place(self):
         self.seeded()
-        run, _ = self.apply(self.chosen(), windows=True)
+        renames = []
+
+        def rename(source, target):
+            renames.append((Path(source).name, Path(target).name, bool(self.backups())))
+            os.replace(source, target)
+
+        run, _ = self.apply(self.chosen(), windows=True, rename=rename)
+        self.assertEqual(len(renames), 2)
+        self.assertEqual(renames[0][0], renames[1][1])
+        self.assertEqual(renames[0][1], renames[1][0])
+        self.assertFalse(any(backed for _, _, backed in renames))
         self.assertEqual(self.program.read_text(), "launcher")
         self.assertEqual(sorted(p.name for p in self.program.parent.iterdir()), [self.program.name])
         self.assertTrue(any(c[-1] == "migrate" for c in run.commands))
@@ -344,6 +427,12 @@ class OwnLauncherTest(unittest.TestCase):
             'C:\\v\\Scripts\\python.exe -m native_team --state "C:\\my state" update --yes',
             str(caught.exception),
         )
+
+    def test_python_path_with_spaces_gets_a_powershell_call_operator(self):
+        argv = ["C:\\Users\\A B\\v\\Scripts\\native-team.exe", "update", ""]
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.refuse_own_launcher(argv, windows=True, python="C:\\Users\\A B\\v\\Scripts\\python.exe")
+        self.assertIn('& "C:\\Users\\A B\\v\\Scripts\\python.exe" -m native_team update ""', str(caught.exception))
 
     def test_module_start_and_other_systems_are_not_refused(self):
         updater.refuse_own_launcher(["C:\\v\\Lib\\native_team\\__main__.py", "update"], windows=True)
