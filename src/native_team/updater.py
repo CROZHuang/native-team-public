@@ -7,6 +7,7 @@ verified ledger backup, the reinstall, the new code's own migration, and a plain
 which running processes still hold old code.
 """
 
+from contextlib import closing
 from importlib import metadata
 import json
 import os
@@ -398,6 +399,19 @@ def refuse_unpinned_downgrade(chosen, *, pinned):
         )
 
 
+def ledger_schema(state):
+    """The ledger's schema generation, or None when it cannot be read right now.
+
+    Only a notice depends on it, so a busy or unreadable ledger never fails an update.
+    """
+    uri = f"{(Path(state) / 'team.sqlite3').as_uri()}?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            return db.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error:
+        return None
+
+
 def _say(message):
     print(message, flush=True)
 
@@ -430,8 +444,9 @@ def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download
                 "Install pip into this environment and run the update again."
             )
         backup = None
+        schema_before = ledger_schema(state) if ledger else None
         if ledger:
-            store = Store(state)
+            store = Store(state, allow_newer=True)  # back up even a ledger from newer code
             try:
                 with store.transaction():
                     backup = verified_backup(store, "before-update")
@@ -464,6 +479,13 @@ def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download
                 f"since a busy ledger can make it fail: {retry}. If it keeps failing, go back: "
                 + (back if previous else "reinstall the previous version")
                 + note
+            )
+        schema_after = ledger_schema(state)
+        if None not in (schema_before, schema_after) and schema_after != schema_before:
+            say(
+                f"The ledger schema changed from {schema_before} to {schema_after}. Restart every "
+                "Native Team process now: MCP connections, waits, workbenches and monitors on the "
+                "old code stop with a restart message until they do."
             )
     else:
         say(f"No ledger in {state} yet; nothing to migrate.")

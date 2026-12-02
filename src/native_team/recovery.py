@@ -4,7 +4,6 @@ The monitor records an offer; only agy's native background completion can wake a
 Neither reset time nor an offer releases availability, claims work or proves execution.
 """
 
-from contextlib import closing
 
 try:
     import fcntl
@@ -242,8 +241,7 @@ class Recovery:
     def reconcile(self, *, now=None, watches=None):
         stamp = time.time() if now is None else now
         if watches is None:
-            with closing(self.store.connect()) as db:
-                db.execute("PRAGMA query_only=ON")
+            with self.store.readonly() as db:
                 watches = native_watches(db, self.store.state)
         with self.store.transaction() as db:
             if not has_recovery(db):

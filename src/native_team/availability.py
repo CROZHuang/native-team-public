@@ -1,6 +1,5 @@
 """Explicit native-conversation cooldowns; never a provider quota or online probe."""
 
-from contextlib import closing
 from datetime import datetime, timezone
 import json
 import math
@@ -282,9 +281,7 @@ class Availability:
         self.store = store
 
     def get(self, actor):
-        with closing(self.store.connect()) as db:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
+        with self.store.readonly() as db:
             self.store.member(db, actor)
             return read_availability(db, actor)
 

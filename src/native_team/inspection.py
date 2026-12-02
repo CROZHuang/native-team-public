@@ -6,7 +6,7 @@ import sqlite3
 
 from .checkouts import project_path
 from .schema import available
-from .store import TeamError
+from .store import TeamError, check_ledger_version
 
 
 @contextmanager
@@ -23,6 +23,7 @@ def readonly_snapshot(state):
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
+            check_ledger_version(db)
             yield db
     except sqlite3.Error as error:
         raise TeamError(f"Could not read team directory at {path}: {error}") from error

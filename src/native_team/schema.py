@@ -7,8 +7,10 @@ import time
 import uuid
 
 from .checkouts import has_checkouts
+from .store import LedgerTooNew, check_ledger_version
+from .store import SCHEMA_VERSION as VERSION  # when (not) to change it: see store.py
 
-VERSION = 1
+__all__ = ["LedgerTooNew", "VERSION", "available", "migrate"]
 AVAILABILITY_TABLE = """CREATE TABLE member_availability (
     member_id TEXT PRIMARY KEY REFERENCES members(id),
     status TEXT NOT NULL CHECK(status IN ('ready','cooldown')),
@@ -120,7 +122,11 @@ TABLES = [
 
 
 def available(db):
-    return db.execute("PRAGMA user_version").fetchone()[0] == VERSION
+    """Whether the flat-team schema is in place; False before migration.
+
+    A ledger upgraded by newer code raises LedgerTooNew instead of looking unmigrated.
+    """
+    return check_ledger_version(db) == VERSION
 
 
 def has_availability(db):
@@ -207,7 +213,7 @@ def migrate(store):
     """Explicit, idempotent migration; a stable live backup precedes all DDL."""
     backup = None
     with store.transaction() as db:
-        version = db.execute("PRAGMA user_version").fetchone()[0]
+        version = check_ledger_version(db)  # never touch a ledger from newer code
         if (
             version == VERSION
             and has_availability(db)

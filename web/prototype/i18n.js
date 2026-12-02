@@ -456,6 +456,7 @@
     "暂时无法读取本机团队记录；请检查记录权限和 Native Team 版本，然后刷新。": "Could not read local team records. Check file permissions and your Native Team version, then refresh.",
     "工作台只提供读取，不支持此操作。": "This operation is unavailable in the read-only workbench.",
     "工作台无法读取此版本的团队记录；请先检查 Native Team 安装与迁移状态。": "This version of the workbench cannot read the team records. Check the installation and migration status.",
+    "团队记录已由更新版本的 Native Team 升级；请重新启动工作台（native-team ui）以加载已安装的版本。": "A newer Native Team upgraded the team records. Restart the workbench (native-team ui) to load the installed version.",
     "未找到此团队；请刷新团队列表。": "Team not found. Refresh the team list.",
     "无法解析任务中保存的写入范围。": "Could not read the task’s declared write scope.",
     "采集状态长时间未更新；当前连接情况未知。": "No recent collection update. Connection status is unknown.",

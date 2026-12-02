@@ -9,7 +9,7 @@ import stat
 import time
 
 from .quota_capture import atomic_json, finite, pseudonym, read_json, text, timestamp
-from .store import conversation_uuid
+from .store import LedgerTooNew, check_ledger_version, conversation_uuid
 
 
 SOURCE = "Claude Code native statusLine"
@@ -60,6 +60,11 @@ def capture(payload, state, *, now=None):
     # Only this UUID is queried. A locked or unavailable ledger must not delay the renderer.
     uri = (state / "team.sqlite3").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+        db.execute("BEGIN")
+        try:
+            check_ledger_version(db)  # in the snapshot the member lookup reads
+        except LedgerTooNew:
+            return  # a newer Native Team owns the ledger; the status line already went through
         member = db.execute(TARGETS + " AND m.native_id=?", (session,)).fetchone()
     if member is None:
         return

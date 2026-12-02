@@ -25,6 +25,32 @@ class TeamError(ValueError):
     pass
 
 
+# The schema generation migrate() writes. It changes only when older code can no longer
+# use the ledger safely: additive changes keep it and are found by schema's has_* checks,
+# so processes still running the previous code keep working until they restart. Code from
+# before 2026-12-02 compares for equality and reads any other value as "not migrated"
+# (no teams, no team wake-ups), so a change also means restarting every process.
+SCHEMA_VERSION = 1
+
+
+class LedgerTooNew(TeamError):
+    """The ledger was upgraded by a newer Native Team than the code in this process."""
+
+
+def check_ledger_version(db):
+    """Refuse a ledger from newer code before anything reads or writes it; return its version."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise LedgerTooNew(
+            f"The team ledger was upgraded by a newer Native Team (schema {version}); this "
+            f"process runs code for schema {SCHEMA_VERSION} and leaves the ledger unchanged. "
+            "Restart it to load the installed version (reconnect the native-team MCP server, "
+            "Claude Code: /mcp; start `native-team wait`, `ui` or `monitor` again), or install "
+            "the newer version with `native-team update`."
+        )
+    return version
+
+
 def conversation_uuid(provider, value):
     try:
         return str(uuid.UUID(value))
@@ -44,63 +70,98 @@ def new_id():
     return str(uuid.uuid4())
 
 
+BOOTSTRAP = (
+    """CREATE TABLE IF NOT EXISTS members (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, alias TEXT NOT NULL,
+        project TEXT NOT NULL, native_id TEXT, last_seen REAL NOT NULL,
+        UNIQUE(project, alias)
+    )""",
+    """CREATE TABLE IF NOT EXISTS work (
+        id TEXT PRIMARY KEY, lead TEXT NOT NULL REFERENCES members(id),
+        project TEXT NOT NULL, intent TEXT NOT NULL, acceptance TEXT NOT NULL,
+        next_step TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL,
+        evidence TEXT NOT NULL DEFAULT '', request_key TEXT NOT NULL,
+        reminders INTEGER NOT NULL DEFAULT 0,
+        created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(lead, request_key)
+    )""",
+    """CREATE TABLE IF NOT EXISTS assignments (
+        id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work(id),
+        owner TEXT NOT NULL REFERENCES members(id), brief TEXT NOT NULL,
+        acceptance TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL,
+        rounds INTEGER NOT NULL DEFAULT 0, request_key TEXT NOT NULL,
+        instruction TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
+        evidence TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
+        UNIQUE(work_id, request_key)
+    )""",
+    """CREATE TABLE IF NOT EXISTS notices (
+        id TEXT PRIMARY KEY, recipient TEXT NOT NULL REFERENCES members(id),
+        work_id TEXT NOT NULL REFERENCES work(id),
+        assignment_id TEXT REFERENCES assignments(id),
+        revision INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+        detail TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
+        received_at REAL, request_key TEXT NOT NULL UNIQUE
+    )""",
+    """CREATE TABLE IF NOT EXISTS events (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT REFERENCES work(id),
+        assignment_id TEXT, kind TEXT NOT NULL, created REAL NOT NULL
+    )""",
+)
+BOOTSTRAP_TABLES = frozenset(("members", "work", "assignments", "notices", "events"))
+
+
 class Store:
-    def __init__(self, state):
+    def __init__(self, state, *, allow_newer=False):
+        """allow_newer is only for `native-team update`: it must back up a ledger that a
+        newer version already upgraded and then replace this older code."""
+        self.allow_newer = allow_newer
         self.state = Path(state).expanduser().resolve()
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state.chmod(0o700)
         self.path = self.state / "team.sqlite3"
-        with closing(self.connect()) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS members (
-                    id TEXT PRIMARY KEY, provider TEXT NOT NULL, alias TEXT NOT NULL,
-                    project TEXT NOT NULL, native_id TEXT, last_seen REAL NOT NULL,
-                    UNIQUE(project, alias)
-                );
-                CREATE TABLE IF NOT EXISTS work (
-                    id TEXT PRIMARY KEY, lead TEXT NOT NULL REFERENCES members(id),
-                    project TEXT NOT NULL, intent TEXT NOT NULL, acceptance TEXT NOT NULL,
-                    next_step TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL,
-                    evidence TEXT NOT NULL DEFAULT '', request_key TEXT NOT NULL,
-                    reminders INTEGER NOT NULL DEFAULT 0,
-                    created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(lead, request_key)
-                );
-                CREATE TABLE IF NOT EXISTS assignments (
-                    id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work(id),
-                    owner TEXT NOT NULL REFERENCES members(id), brief TEXT NOT NULL,
-                    acceptance TEXT NOT NULL, state TEXT NOT NULL, revision INTEGER NOT NULL,
-                    rounds INTEGER NOT NULL DEFAULT 0, request_key TEXT NOT NULL,
-                    instruction TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
-                    evidence TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
-                    UNIQUE(work_id, request_key)
-                );
-                CREATE TABLE IF NOT EXISTS notices (
-                    id TEXT PRIMARY KEY, recipient TEXT NOT NULL REFERENCES members(id),
-                    work_id TEXT NOT NULL REFERENCES work(id),
-                    assignment_id TEXT REFERENCES assignments(id),
-                    revision INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
-                    detail TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
-                    received_at REAL, request_key TEXT NOT NULL UNIQUE
-                );
-                CREATE TABLE IF NOT EXISTS events (
-                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT REFERENCES work(id),
-                    assignment_id TEXT, kind TEXT NOT NULL, created REAL NOT NULL
-                );
-            """)
+        with closing(self.connect()) as db:  # refuses a newer ledger unless allow_newer
+            if db.execute("PRAGMA user_version").fetchone()[0] <= SCHEMA_VERSION:
+                db.execute("PRAGMA journal_mode=WAL")  # cannot change inside a transaction
+            present = {
+                row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not BOOTSTRAP_TABLES <= present:
+                # Decide and create under one writer lock, so a newer migrate cannot commit
+                # between the version check and the DDL (executescript would COMMIT first).
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    if db.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
+                        if not self.allow_newer:
+                            check_ledger_version(db)  # raises LedgerTooNew
+                    else:
+                        for statement in BOOTSTRAP:
+                            db.execute(statement)
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
         self.path.chmod(0o600)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        if not self.allow_newer:
+            try:
+                check_ledger_version(db)
+            except BaseException:
+                db.close()
+                raise
         return db
 
     @contextmanager
     def readonly(self):
+        """One consistent read snapshot, its schema version checked inside that snapshot."""
         db = self.connect()
         try:
             db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            if not self.allow_newer:
+                check_ledger_version(db)  # starts the snapshot every later read in it uses
             yield db
         finally:
             db.close()
@@ -110,6 +171,8 @@ class Store:
         db = self.connect()
         try:
             db.execute("BEGIN IMMEDIATE")
+            if not self.allow_newer:
+                check_ledger_version(db)  # again under the writer lock: a migrate may have won
             yield db
             db.commit()
         except BaseException:

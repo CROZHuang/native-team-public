@@ -1,5 +1,6 @@
 """Read projections for the local workbench. No Store, enrollment or receipts."""
 
+from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
@@ -10,7 +11,7 @@ from . import checkouts
 from .inspection import readonly_snapshot
 from .monitor import summary as monitor_summary
 from .schema import available, has_availability
-from .store import TeamError
+from .store import LedgerTooNew, TeamError
 from .availability import member_progress
 from .workbench_workflow import workflow_history
 from .quota_collector import collector_status
@@ -26,6 +27,18 @@ SECTIONS = {
 
 class SchemaError(TeamError):
     """A readable ledger needs an explicit schema upgrade, not an implicit UI write."""
+
+
+@contextmanager
+def _snapshot(state):
+    """A read-only snapshot; a ledger from newer code asks for a workbench restart."""
+    try:
+        with readonly_snapshot(state) as db:
+            yield db
+    except LedgerTooNew:
+        raise SchemaError(
+            "团队记录已由更新版本的 Native Team 升级；请重新启动工作台（native-team ui）以加载已安装的版本。"
+        ) from None
 
 
 def _schema(db):
@@ -90,7 +103,7 @@ def _monitor_summary(state, db, team_id=None):
 
 
 def directory(state):
-    with readonly_snapshot(state) as db:
+    with _snapshot(state) as db:
         _schema(db)
         stamp = time.time()
         if db is None:
@@ -273,7 +286,7 @@ def _page(db, identity, section, cursor=None):
 
 
 def team_detail(state, identity):
-    with readonly_snapshot(state) as db:
+    with _snapshot(state) as db:
         stamp = time.time()
         result = _team(db, identity)
         result["members"] = [
@@ -344,6 +357,6 @@ def team_detail(state, identity):
 
 
 def record_page(state, identity, section, cursor=None):
-    with readonly_snapshot(state) as db:
+    with _snapshot(state) as db:
         _team(db, identity)
         return _page(db, identity, section, cursor)
