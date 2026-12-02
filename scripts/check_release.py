@@ -29,6 +29,7 @@ PORTABLE_TESTS = (
     "test_workbench_quota",
     "test_monitor_portable",
     "test_update",
+    "test_quota_store",
 )
 
 
