@@ -22,6 +22,8 @@ from .schema import has_native_quota
 from .store import CLAUDE_ALIASES, TeamError, new_id
 
 RECORDER = "native quota monitor"
+# A hold's resume time and a window's reset count as the same moment within this margin.
+WINDOW_MATCH_SECONDS = 300
 FRESH_SECONDS = 300
 
 
@@ -204,6 +206,38 @@ def _fill_from_account(view, peers, now):
         applicable = [w for w in view["windows"] if w.get("applies", True)]
         view["stale"] = bool(applicable) and all(w["stale"] for w in applicable)
         view["shared_account"] = True
+
+
+def hold_window(db, member_id, availability):
+    """The quota window an explicit hold waits for, or None.
+
+    A cooldown waits for a window when it ends at that window's reset and the window's
+    reading was recorded with the hold, or is the one the hold was recorded on top of
+    (the previous revision: the Pincer guard reads the monitor's observation and pauses
+    until its reset). A pause for any other reason, with another end time, an unknown
+    end, or on top of an older reading, keeps its own end.
+    """
+    reset = availability.get("resume_after")
+    if availability.get("status") != "cooldown" or reset is None:
+        return None
+    quota = db.execute(
+        "SELECT availability_revision,observations FROM member_quota WHERE member_id=?",
+        (member_id,),
+    ).fetchone()
+    if not quota or quota["availability_revision"] not in {
+        availability["revision"],
+        availability["revision"] - 1,
+    }:
+        return None
+    for observation in json.loads(quota["observations"]):
+        resets = observation.get("resets_at")
+        if (
+            observation.get("bucket")
+            and resets is not None
+            and abs(resets - reset) <= WINDOW_MATCH_SECONDS
+        ):
+            return observation["bucket"]
+    return None
 
 
 def native_member_view(db, member_id, *, now, state=None):
@@ -855,8 +889,124 @@ class QuotaStore:
                             "account_key": row["account_key"],
                         }
                     )
+            transitions.extend(self._release_window_holds(db, rows, stamp, threshold))
             self._notify(db, transitions)
         return transitions
+
+    def _release_window_holds(self, db, rows, stamp, threshold):
+        """End an explicit hold early once the provider reports that its window has reset.
+
+        The hold must be bound to a window (hold_window), and the automatic policy must not
+        hold the member in cooldown itself: that one clears only through the native source
+        that reported the exhaustion. The evidence is the freshest verified reading of the
+        same provider, from this member or any enrolled source on its verified account (as
+        the workbench shows it), observed after the hold was recorded: that window now
+        resets after the hold's resume time, and the reading allows work (Codex: ordinary
+        use allowed; others: a positive remainder with no exhausted applicable window).
+        After the release the record is the monitor's, like any member that was never held.
+        """
+        released = []
+        for row in rows:
+            availability = read_availability(db, row["member_id"], now=stamp)
+            if not availability["held"] or availability["recorded_by"] == RECORDER:
+                continue
+            if row["association"] != "verified":
+                continue
+            bucket = hold_window(db, row["member_id"], availability)
+            if bucket is None:
+                continue
+            policy = db.execute(
+                "SELECT posture FROM native_quota_policy WHERE member_id=?",
+                (row["member_id"],),
+            ).fetchone()
+            if policy and policy["posture"] == "cooldown":
+                continue
+            related = [
+                r
+                for r in db.execute(
+                    "SELECT * FROM native_quota_sources WHERE provider=? AND association='verified'",
+                    (row["provider"],),
+                )
+                if (
+                    r["member_id"] == row["member_id"]
+                    or (row["account_key"] and r["account_key"] == row["account_key"])
+                )
+                and availability["updated"] < r["observed_at"] <= stamp
+                and stamp - r["observed_at"] < FRESH_SECONDS
+            ]
+            evidence = None
+            for candidate in sorted(related, key=lambda r: r["observed_at"], reverse=True):
+                view = source_view(candidate, now=stamp)
+                windows = [
+                    w for w in view["windows"]
+                    if applicable(w, row["provider"], row["model"]) and not w["stale"]
+                ]
+                if any(w["bucket"] == bucket for w in windows):
+                    evidence = (candidate, json.loads(candidate["snapshot"]), windows)
+                    break  # decide on the freshest report of this window only
+            if evidence is None:
+                continue
+            candidate, meta, windows = evidence
+            window = next(w for w in windows if w["bucket"] == bucket)
+            if (
+                window.get("resets_at") is None
+                or window["resets_at"] <= availability["resume_after"] + WINDOW_MATCH_SECONDS
+                or any(w.get("blocked") or w.get("remaining") == 0 for w in windows)
+                or (row["provider"] == "codex" and meta.get("ordinary_allowed") is not True)
+                or (row["provider"] != "codex" and not (window.get("remaining") or 0) > 0)
+            ):
+                continue
+            remaining = window.get("remaining")
+            known = [w["remaining"] for w in windows if w.get("remaining") is not None]
+            posture = "conserve" if known and min(known) <= threshold else "normal"
+            reason = (
+                f"原生客户端报告 {bucket} 已进入新的额度窗口"
+                + (f"（剩余 {remaining:g}%）" if remaining is not None else "")
+                + f"；{availability['recorded_by']} 记录的暂停原定到 "
+                + time.strftime("%m-%d %H:%M", time.localtime(availability["resume_after"]))
+                + "，现提前结束。"
+            )
+            observations = validate_observations(
+                [
+                    {
+                        "source": meta["source"],
+                        "scope": "window",
+                        "bucket": w["bucket"],
+                        "observed_at": candidate["observed_at"],
+                        "expires_at": candidate["observed_at"] + FRESH_SECONDS,
+                        "remaining": w.get("remaining"),
+                        "unit": "percent" if w.get("remaining") is not None else None,
+                        "resets_at": w.get("resets_at")
+                        if w.get("resets_at") and w["resets_at"] > candidate["observed_at"]
+                        else None,
+                    }
+                    for w in windows
+                ][:8],
+                max(stamp, candidate["observed_at"]),
+            )
+            _save_availability(
+                db, row["member_id"], availability["revision"], "ready", reason, None, stamp, RECORDER
+            )
+            db.execute(
+                """INSERT INTO member_quota(member_id,posture,availability_revision,observations)
+                VALUES(?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET posture=excluded.posture,
+                availability_revision=excluded.availability_revision,observations=excluded.observations""",
+                (
+                    row["member_id"],
+                    posture,
+                    availability["revision"] + 1,
+                    json.dumps(observations, ensure_ascii=False),
+                ),
+            )
+            released.append(
+                {
+                    "member_id": row["member_id"],
+                    "posture": posture,
+                    "reason": reason,
+                    "account_key": row["account_key"],
+                }
+            )
+        return released
 
     def _notify(self, db, transitions):
         grouped = {}

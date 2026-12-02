@@ -138,7 +138,12 @@ def main():
     )
     cooldown.add_argument(
         "--resume-after",
-        help="Known reset epoch or ISO timestamp with timezone; omit if unknown",
+        help=(
+            "Known reset epoch or ISO timestamp with timezone; omit if unknown. A cooldown "
+            "set to the reset of the quota window recorded with it, or just before it, "
+            "ends early once the provider reports that window has reset; to pause "
+            "regardless of quota, give another time or none"
+        ),
     )
     cooldown.add_argument("--reason", default="")
     cooldown.add_argument(
