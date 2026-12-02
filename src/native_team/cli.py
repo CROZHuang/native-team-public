@@ -212,10 +212,10 @@ def main():
     )
     update.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     args = parser.parse_args()
-    if args.command not in ("mcp", "workbench-quota-stream"):
+    if args.command not in ("mcp", "claude-quota-stream", "workbench-quota-stream"):
         # Redirected output on Windows uses a legacy code page that cannot encode every
         # path or title; escape what it cannot show instead of failing mid-command.
-        # MCP speaks JSON over stdio and the quota stream passes bytes through unchanged.
+        # MCP speaks JSON over stdio and the quota streams pass bytes through unchanged.
         for stream in (sys.stdout, sys.stderr):
             if hasattr(stream, "reconfigure"):
                 stream.reconfigure(errors="backslashreplace")
@@ -544,9 +544,13 @@ def main():
 
             print(describe(installation()))
         elif args.command == "update":
-            from .updater import UpdateError, apply, describe, plan, refuse_unpinned_downgrade
+            from .updater import (
+                UpdateError, apply, describe, plan, refuse_own_launcher, refuse_unpinned_downgrade,
+            )
 
             try:
+                if not args.check:
+                    refuse_own_launcher()
                 chosen = plan(ref=args.ref, source=args.source)
                 print(f"Installed: {describe(chosen['installed'])}")
                 if chosen["verified"]:

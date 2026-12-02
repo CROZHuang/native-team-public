@@ -10,7 +10,7 @@ which running processes still hold old code.
 from importlib import metadata
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
@@ -33,7 +33,6 @@ MONITOR_UNIT = "native-team-monitor.service"
 SHA = re.compile(r"[0-9a-f]{40}")
 ARCHIVE = re.compile(r"/archive/([0-9a-f]{40})\.(?:zip|tar\.gz)$")
 RESPONSE_LIMIT = 4 * 1024 * 1024
-ASIDE_SUFFIX = ".old"
 
 
 class UpdateError(Exception):
@@ -184,7 +183,8 @@ def executable(dist=None):
         except metadata.PackageNotFoundError:
             dist = None
     for entry in (dist.files or []) if dist is not None else []:
-        if entry.name == name:
+        # RECORD uses "/", but accept "\\" too so a Windows record is never missed.
+        if str(entry).replace("\\", "/").rsplit("/", 1)[-1] == name:
             path = Path(os.path.normpath(dist.locate_file(entry)))
             if path.is_file():
                 return path
@@ -218,35 +218,56 @@ def restart_monitor(program, run=subprocess.run, unit=None, platform=sys.platfor
     return "restarted" if done.returncode == 0 else "failed"
 
 
-def sweep_aside(program):
-    """Delete launchers set aside by earlier updates once no process still runs them."""
-    for path in Path(program).parent.glob(f"{Path(program).name}.*{ASIDE_SUFFIX}"):
-        try:
-            path.unlink()
-        except OSError:
-            pass  # Still running; a later update removes it.
+def module_command(python=None):
+    """How to start Native Team without its console-script launcher."""
+    return [str(python or sys.executable), "-m", "native_team"]
 
 
-def set_aside(program, windows=None):
-    """On Windows, rename the running launcher so pip can install a new one in its place.
+def refuse_own_launcher(argv=None, windows=None, python=None):
+    """On Windows, the update cannot replace the launcher that is running it.
 
-    Windows refuses to delete or overwrite an executable that any process is running, but
-    it allows a rename. pip skips a recorded file that no longer exists, so the reinstall
-    then writes a fresh launcher. Returns the new name, or None when nothing was moved.
+    pip's native-team.exe runs Python on the launcher file itself, and that open handle
+    blocks deleting or renaming it until the process ends. pip refuses to modify itself
+    from pip.exe for the same reason; this does the same and names the command to use.
+    """
+    windows = os.name == "nt" if windows is None else windows
+    argv = sys.argv if argv is None else argv
+    if windows and PureWindowsPath(argv[0]).name.lower() in ("native-team", "native-team.exe"):
+        command = " ".join(
+            f'"{part}"' if " " in part else part for part in [*module_command(python), *argv[1:]]
+        )
+        raise UpdateError(
+            f"On Windows, run the update through Python so native-team.exe can be replaced: {command}"
+        )
+
+
+def ensure_launcher_free(program, windows=None, rename=os.replace):
+    """Fail before any change if another process holds the Windows launcher open.
+
+    pip moves the old launcher aside and writes a new one; both fail while a process
+    started from native-team.exe is running. A rename there and back is the same test.
     """
     windows = os.name == "nt" if windows is None else windows
     program = Path(program)
     if not windows or not program.exists():
-        return None
-    aside = program.with_name(f"{program.name}.{uuid.uuid4().hex[:8]}{ASIDE_SUFFIX}")
-    os.replace(program, aside)
-    return aside
-
-
-def restore_aside(program, aside):
-    """Put the old launcher back if the reinstall did not write a new one."""
-    if aside is not None and not Path(program).exists():
-        os.replace(aside, program)
+        return
+    probe = program.with_name(f"{program.name}.{uuid.uuid4().hex[:8]}.probe")
+    try:
+        rename(program, probe)
+    except OSError:
+        raise UpdateError(
+            f"{program.name} is in use by another process, such as an MCP connection, the "
+            "workbench or the monitor started from it. Nothing was changed. Close those "
+            "processes, or start them with `python -m native_team ...` so updates can replace "
+            "the launcher, then run the update again."
+        ) from None
+    try:
+        rename(probe, program)
+    except OSError as error:
+        raise UpdateError(
+            f"Could not rename {probe} back to {program.name} ({error}). Nothing else was "
+            "changed; rename it back by hand before using Native Team."
+        ) from None
 
 
 def has_setuptools(python, run=subprocess.run):
@@ -341,7 +362,7 @@ def _say(message):
 
 
 def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download,
-          python=None, program=None, say=_say, windows=None):
+          python=None, program=None, say=_say, windows=None, rename=os.replace):
     """Download, back up, reinstall, migrate with the new code, then restart what can be."""
     python = sys.executable if python is None else python
     program = executable() if program is None else Path(program)
@@ -358,18 +379,14 @@ def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download
             # Fetch before writing anything, so a network failure leaves no new backup.
             lock = Path(temp) / "requirements.lock"
             download(chosen["lock_url"], lock)
+        ensure_launcher_free(program, windows, rename)
         backup = None
         if ledger:
             store = Store(state)
             with store.transaction():
                 backup = verified_backup(store, "before-update")
             say(f"Ledger backup: {backup}")
-        sweep_aside(program)
-        aside = set_aside(program, windows)
-        try:
-            pip_install(python, chosen["spec"], lock, local=chosen["local"], run=run)
-        finally:
-            restore_aside(program, aside)
+        pip_install(python, chosen["spec"], lock, local=chosen["local"], run=run)
     previous = chosen["installed"].get("commit")
     if ledger:
         migrated = run([str(program), "--state", str(state), "migrate"], check=False)

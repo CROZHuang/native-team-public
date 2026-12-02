@@ -159,6 +159,16 @@ class LauncherTest(unittest.TestCase):
             dist = self.fake_dist(root, [f"../user-bin/{self.name}", "native_team/__init__.py"])
             self.assertEqual(updater.executable(dist), launcher)
 
+    @unittest.skipUnless(os.name == "nt", "a backslash is a path separator only on Windows")
+    def test_launcher_recorded_with_backslashes_is_found(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            launcher = root / "user-bin" / self.name
+            launcher.parent.mkdir()
+            launcher.write_text("")
+            dist = self.fake_dist(root, [f"..\\user-bin\\{self.name}"])
+            self.assertEqual(updater.executable(dist), launcher)
+
     def test_missing_record_falls_back_to_the_interpreter_scripts(self):
         with tempfile.TemporaryDirectory() as temp:
             dist = self.fake_dist(Path(temp), ["native_team/__init__.py"])
@@ -300,27 +310,40 @@ class ApplyTest(unittest.TestCase):
         run, _ = self.apply(self.chosen(status="behind"), pinned=True)
         self.assertTrue(any(c[-1] == "migrate" for c in run.commands))
 
-    def test_windows_launcher_is_set_aside_and_restored_when_pip_fails(self):
-        run = Recorder(fail=("--force-reinstall",))
-        with self.assertRaises(updater.UpdateError):
-            self.apply(self.chosen(), run=run, windows=True)
+    def test_windows_launcher_in_use_stops_before_backup_and_pip(self):
+        self.seeded()
+        run = Recorder()
+
+        def locked(source, target):
+            raise PermissionError(32, "The process cannot access the file")
+
+        with self.assertRaisesRegex(updater.UpdateError, "in use by another process"):
+            self.apply(self.chosen(), run=run, windows=True, rename=locked)
+        self.assertEqual(self.backups(), [])
+        self.assertEqual(run.commands, [])
         self.assertEqual(self.program.read_text(), "launcher")
-        self.assertEqual(list(self.program.parent.glob("*.old")), [])
 
-    def test_windows_old_launcher_stays_aside_when_pip_wrote_a_new_one(self):
-        program = self.program
+    def test_free_windows_launcher_is_probed_and_left_in_place(self):
+        self.seeded()
+        run, _ = self.apply(self.chosen(), windows=True)
+        self.assertEqual(self.program.read_text(), "launcher")
+        self.assertEqual(sorted(p.name for p in self.program.parent.iterdir()), [self.program.name])
+        self.assertTrue(any(c[-1] == "migrate" for c in run.commands))
 
-        class Installs(Recorder):
-            def __call__(self, command, check=False, **options):
-                if "--force-reinstall" in [str(c) for c in command]:
-                    program.write_text("new launcher")
-                return super().__call__(command, check, **options)
 
-        self.apply(self.chosen(), run=Installs(), windows=True)
-        self.assertEqual(program.read_text(), "new launcher")
-        self.assertEqual(len(list(program.parent.glob("native-team.*.old"))), 1)
-        updater.sweep_aside(program)  # No process holds it here, so the next update removes it.
-        self.assertEqual(list(program.parent.glob("native-team.*.old")), [])
+class OwnLauncherTest(unittest.TestCase):
+    def test_update_from_the_windows_launcher_names_the_python_command(self):
+        argv = ["C:\\v\\Scripts\\native-team.exe", "--state", "C:\\my state", "update", "--yes"]
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.refuse_own_launcher(argv, windows=True, python="C:\\v\\Scripts\\python.exe")
+        self.assertIn(
+            'C:\\v\\Scripts\\python.exe -m native_team --state "C:\\my state" update --yes',
+            str(caught.exception),
+        )
+
+    def test_module_start_and_other_systems_are_not_refused(self):
+        updater.refuse_own_launcher(["C:\\v\\Lib\\native_team\\__main__.py", "update"], windows=True)
+        updater.refuse_own_launcher(["/v/bin/native-team", "update"], windows=False)
 
 
 class MonitorUnitTest(unittest.TestCase):
