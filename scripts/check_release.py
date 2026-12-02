@@ -254,9 +254,40 @@ def main():
         check_workbench(command, root, env)
         check_update(command, root / "研究 #100%", wheel, root, env)
         # Only the fixture modules are importable from cwd. Native Team is installed in the venv.
-        run([python, "-B", "-m", "unittest", "-v", *PORTABLE_TESTS], cwd=ROOT / "tests")
+        tests = subprocess.run(
+            [python, "-B", "-m", "unittest", "-v", *PORTABLE_TESTS],
+            cwd=ROOT / "tests", env=env, timeout=450, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        print(tests.stderr, file=sys.stderr, flush=True)
+        if tests.returncode:
+            failed = [
+                line.split(" (")[0] for line in tests.stderr.splitlines()
+                if line.startswith(("FAIL: ", "ERROR: "))
+            ]
+            raise RuntimeError(f"Portable tests failed: {'; '.join(failed) or 'see the log'}")
     print("Installed-wheel compatibility checks passed.", flush=True)
 
 
+def annotate(error):
+    """Name the failure in a GitHub annotation; unlike job logs, annotations need no sign-in."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    import traceback
+
+    here = [f for f in traceback.extract_tb(error.__traceback__) if Path(f.filename).name == Path(__file__).name]
+    where = f" (check_release.py:{here[-1].lineno} in {here[-1].name})" if here else ""
+    text = f"{type(error).__name__}: {error}"[:1500] + where
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::error title=Installed-wheel check::{text}", flush=True)
+
+
 if __name__ == "__main__":
-    main()
+    # A Windows runner's console is not UTF-8; paths in this check are not ASCII.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")
+    try:
+        main()
+    except Exception as error:
+        annotate(error)
+        raise
