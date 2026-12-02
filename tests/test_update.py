@@ -124,6 +124,21 @@ class ChoiceTest(unittest.TestCase):
         updater.refuse_unpinned_downgrade({"status": "ahead"}, pinned=False)
 
 
+class CliOutputTest(unittest.TestCase):
+    def test_non_ascii_path_on_a_legacy_code_page_is_escaped_not_fatal(self):
+        # A redirected Windows console is cp1252 or similar; the state path here is not.
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+            package_root = str(Path(updater.__file__).resolve().parents[1])
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [package_root, env.get("PYTHONPATH")]))
+            done = subprocess.run(
+                [sys.executable, "-m", "native_team.cli", "--state", str(Path(temp) / "研究"), "migrate"],
+                env=env, capture_output=True, timeout=120,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr.decode("cp1252", "replace"))
+        self.assertIn(b"\\u7814\\u7a76", done.stdout)
+
+
 class LauncherTest(unittest.TestCase):
     name = "native-team.exe" if os.name == "nt" else "native-team"
 

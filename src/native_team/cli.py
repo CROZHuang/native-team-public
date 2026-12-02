@@ -212,6 +212,13 @@ def main():
     )
     update.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     args = parser.parse_args()
+    if args.command not in ("mcp", "workbench-quota-stream"):
+        # Redirected output on Windows uses a legacy code page that cannot encode every
+        # path or title; escape what it cannot show instead of failing mid-command.
+        # MCP speaks JSON over stdio and the quota stream passes bytes through unchanged.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(errors="backslashreplace")
     try:
         if args.command == "task-manifest":
             from .change_manifest import build

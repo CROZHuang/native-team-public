@@ -91,7 +91,8 @@ def check_update(command, state, wheel, directory, env):
         )
         print(result.stdout, result.stderr[-4000:], sep="\n", flush=True)
         if result.returncode != 0:
-            raise RuntimeError("native-team update failed while another process was running")
+            tail = (result.stderr.strip() or result.stdout.strip())[-1200:]
+            raise RuntimeError(f"native-team update failed while another process was running: {tail}")
         if "Ledger backup:" not in result.stdout:
             raise RuntimeError("Update did not report its ledger backup")
         if os.name == "nt" and not list(Path(command[0]).parent.glob("native-team.exe.*.old")):
@@ -105,7 +106,7 @@ def check_update(command, state, wheel, directory, env):
         raise RuntimeError("Update did not leave exactly one complete ledger backup")
     version = subprocess.run(
         [*command, "version"], cwd=directory, env=env, timeout=60,
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
     )
     if "install: archive" not in version.stdout:
         raise RuntimeError(f"Unexpected install record after update: {version.stdout}")
