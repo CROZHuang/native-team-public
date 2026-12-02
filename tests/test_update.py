@@ -1,5 +1,6 @@
 """native-team update: plan, ordering and data safety with a fake remote and fake pip."""
 
+from contextlib import closing
 from importlib import metadata
 import os
 from pathlib import Path
@@ -70,7 +71,9 @@ def installed(commit=OLD, kind="archive"):
 
 
 def ledger_rows(state):
-    with sqlite3.connect(Path(state) / "team.sqlite3") as db:
+    # closing(): a bare `with connect()` leaves the file open until GC, and Windows then
+    # refuses to delete the temporary directory.
+    with closing(sqlite3.connect(Path(state) / "team.sqlite3")) as db:
         tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         return {t: db.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in tables}
 
@@ -215,7 +218,8 @@ class TargetTest(unittest.TestCase):
 class ApplyTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        # Resolved like Store does: Windows runners report the temp folder by its short name.
+        self.root = Path(self.temp.name).resolve()
         self.state = self.root / "state"
         self.program = self.root / "bin" / "native-team"
         self.program.parent.mkdir()
@@ -261,7 +265,7 @@ class ApplyTest(unittest.TestCase):
         self.assertTrue(any(c[0] == str(self.program) and c[-1] == "migrate" for c in run.commands))
         backups = self.backups()
         self.assertEqual(len(backups), 1)
-        with sqlite3.connect(backups[0]) as db:
+        with closing(sqlite3.connect(backups[0])) as db:
             self.assertEqual(db.execute("SELECT alias FROM members").fetchall(), [("codex-probe",)])
         self.assertEqual(ledger_rows(self.state), rows)
         self.assertTrue(any("Ledger backup" in line for line in lines))

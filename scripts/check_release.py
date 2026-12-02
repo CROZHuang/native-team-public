@@ -289,12 +289,21 @@ def main():
         )
         print(tests.stderr, file=sys.stderr, flush=True)
         if tests.returncode:
-            failed = [
-                line.split(" (")[0] for line in tests.stderr.splitlines()
-                if line.startswith(("FAIL: ", "ERROR: "))
-            ]
-            raise RuntimeError(f"Portable tests failed: {'; '.join(failed) or 'see the log'}")
+            raise RuntimeError(f"Portable tests failed: {failure_summary(tests.stderr) or 'see the log'}")
     print("Installed-wheel compatibility checks passed.", flush=True)
+
+
+def failure_summary(stderr):
+    """Each failed test with the last line of its traceback, for the CI annotation."""
+    details = stderr.split("\n" + "-" * 70 + "\nRan ")[0]
+    blocks = details.split("=" * 70 + "\n")[1:]
+    parts = []
+    for block in blocks:
+        lines = [line for line in block.splitlines() if line.strip() and not set(line) <= {"-"}]
+        if lines and lines[0].startswith(("FAIL: ", "ERROR: ")):
+            name = lines[0].split(" (")[0]
+            parts.append(f"{name} -> {lines[-1].strip()[:300]}" if len(lines) > 1 else name)
+    return "; ".join(parts)
 
 
 def annotate(error):
