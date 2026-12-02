@@ -14,10 +14,12 @@ from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import sysconfig
 import tempfile
+import urllib.error
 import urllib.request
 from urllib.parse import unquote, urlparse
 import uuid
@@ -126,6 +128,7 @@ def _green_runs(runs, repository):
         for run in (runs.get("workflow_runs") or [] if isinstance(runs, dict) else [])
         if isinstance(run, dict)
         and run.get("conclusion") == "success"
+        and run.get("event") == "push"
         and SHA.fullmatch(run.get("head_sha") or "")
         and (run.get("head_repository") or {}).get("full_name") == repository
     ]
@@ -139,9 +142,10 @@ def verified_commit(repository=REPOSITORY, ref=None, fetch=_get_json):
     """
     runs_url = f"{API}/repos/{repository}/actions/workflows/{WORKFLOW}/runs"
     if ref is not None:
+        ref = ref.strip().lower()
         if not SHA.fullmatch(ref):
             raise UpdateError("--ref needs a full 40-character commit SHA")
-        green = _green_runs(fetch(f"{runs_url}?head_sha={ref}&status=success&per_page=20"), repository)
+        green = _green_runs(fetch(f"{runs_url}?head_sha={ref}&event=push&status=success&per_page=20"), repository)
         if not any(run["head_sha"] == ref for run in green):
             raise UpdateError(f"{ref} has no successful compatibility run")
         return ref
@@ -233,9 +237,9 @@ def refuse_own_launcher(argv=None, windows=None, python=None):
     windows = os.name == "nt" if windows is None else windows
     argv = sys.argv if argv is None else argv
     if windows and PureWindowsPath(argv[0]).name.lower() in ("native-team", "native-team.exe"):
-        command = " ".join(
-            f'"{part}"' if " " in part else part for part in [*module_command(python), *argv[1:]]
-        )
+        command = subprocess.list2cmdline([*module_command(python), *argv[1:]])
+        if command.startswith('"'):
+            command = f"& {command}   (PowerShell; leave out the leading & in cmd.exe)"
         raise UpdateError(
             f"On Windows, run the update through Python so native-team.exe can be replaced: {command}"
         )
@@ -272,11 +276,14 @@ def ensure_launcher_free(program, windows=None, rename=os.replace):
 
 
 def has_setuptools(python, run=subprocess.run):
-    probe = run([str(python), "-c", "import setuptools"], check=False, capture_output=True)
+    probe = run(
+        [str(python), "-c", "import setuptools, sys; sys.exit(int(setuptools.__version__.split('.')[0]) < 77)"],
+        check=False, capture_output=True,
+    )
     return probe.returncode == 0
 
 
-def pip_install(python, spec, constraints, *, local=False, run=subprocess.run):
+def pip_install(python, spec, constraints, *, local=False, run=subprocess.run, windows=False):
     """Dependencies first under the lock, then replace the package itself.
 
     pip may keep an unchanged version number in place, so the second step forces the
@@ -293,8 +300,13 @@ def pip_install(python, spec, constraints, *, local=False, run=subprocess.run):
     ):
         if run(command, check=False).returncode != 0:
             raise UpdateError(
-                "pip did not finish (see its output above). The ledger was not changed; "
-                "run the update again once the cause is fixed."
+                "pip did not finish (see its output above). The ledger was not changed. "
+                "Dependencies may already be at their new versions while the package is not, "
+                "so run the update again once the cause is fixed."
+                + (
+                    " If pip reported a file in use, close the native-team conversations, "
+                    "workbench and monitor, then run it again." if windows else ""
+                )
             )
 
 
@@ -334,8 +346,17 @@ def plan(*, ref=None, source=None, repository=REPOSITORY, fetch=_get_json, info=
     elif current:
         try:
             status, titles = compare(repository, current, target, fetch)
-        except (OSError, ValueError, UpdateError):
-            status = "unknown"
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise UpdateError(
+                    f"GitHub did not compare the installed commit with the target ({error.code}); "
+                    "nothing was changed. Try again later."
+                ) from None
+            # 404: the installed commit is unknown to the repository, so the order is unknown.
+        except (OSError, ValueError) as error:
+            raise UpdateError(
+                f"Could not compare the installed commit with the target ({error}); nothing was changed."
+            ) from None
     return {
         "installed": info,
         "target": target,
@@ -365,13 +386,16 @@ def _say(message):
 def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download,
           python=None, program=None, say=_say, windows=None, rename=os.replace):
     """Download, back up, reinstall, migrate with the new code, then restart what can be."""
+    from .monitor import running  # before pip: modules loaded afterwards would be the new code
+
     python = sys.executable if python is None else python
     program = executable() if program is None else Path(program)
+    windows = os.name == "nt" if windows is None else windows
     if chosen["status"] == "identical":
         say("Native Team is already at the verified commit; nothing changed.")
         return 0
     refuse_unpinned_downgrade(chosen, pinned=pinned)
-    state = Path(state)
+    state = Path(state).expanduser().resolve()  # as Store does, so `--state=~/x` finds the ledger
     ledger = (state / "team.sqlite3").exists()
     sys.stdout.flush()  # Keep our lines in order with pip's directly written output.
     with tempfile.TemporaryDirectory(prefix="native-team-update-") as temp:
@@ -381,23 +405,44 @@ def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download
             lock = Path(temp) / "requirements.lock"
             download(chosen["lock_url"], lock)
         ensure_launcher_free(program, windows, rename)
+        if run([str(python), "-m", "pip", "--version"], check=False, capture_output=True).returncode != 0:
+            raise UpdateError(
+                f"pip is not available for {python}; nothing was changed. "
+                "Install pip into this environment and run the update again."
+            )
         backup = None
         if ledger:
             store = Store(state)
-            with store.transaction():
-                backup = verified_backup(store, "before-update")
+            try:
+                with store.transaction():
+                    backup = verified_backup(store, "before-update")
+            except sqlite3.Error as error:
+                raise UpdateError(
+                    f"Could not back up the ledger ({error}); nothing was changed. "
+                    "If another native-team process was busy writing, run the update again."
+                ) from None
             say(f"Ledger backup: {backup}")
-        pip_install(python, chosen["spec"], lock, local=chosen["local"], run=run)
+        pip_install(python, chosen["spec"], lock, local=chosen["local"], run=run, windows=windows)
     previous = chosen["installed"].get("commit")
     if ledger:
-        migrated = run([str(program), "--state", str(state), "migrate"], check=False)
-        if migrated.returncode != 0:
-            rollback = (
-                f"native-team update --ref {previous}" if previous else "reinstall the previous version"
-            )
+        # A fresh interpreter imports the newly installed code; cwd=state keeps a stray
+        # native_team folder in the caller's directory out of the import path.
+        command = [*module_command(python), "--state", str(state), "migrate"]
+        try:
+            failed = run(command, check=False, cwd=state).returncode != 0
+        except OSError:
+            failed = True
+        if failed:
+            if windows:
+                back = [*module_command(python), "--state", str(state), "update", "--ref", previous or ""]
+            else:
+                back = [str(program), "--state", str(state), "update", "--ref", previous or ""]
+            join = subprocess.list2cmdline if windows else shlex.join
             raise UpdateError(
                 "The new version could not migrate the ledger. "
-                f"The copy taken before the update is {backup}. To go back: {rollback}"
+                f"The copy taken before the update is {backup}. Run the migration again first, "
+                f"since a busy ledger can make it fail: {join(command)}. If it keeps failing, go back: "
+                + (join(back) if previous else "reinstall the previous version")
             )
     else:
         say(f"No ledger in {state} yet; nothing to migrate.")

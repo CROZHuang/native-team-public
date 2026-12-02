@@ -1,9 +1,10 @@
 """`python -m native_team`: the same commands without the console-script launcher.
 
-On Windows, long-running processes started this way leave native-team.exe free, so
-`native-team update` can replace it while they keep running.
+On Windows, `native-team update` must run this way: an update started from
+native-team.exe cannot replace the launcher that is running it.
 """
 
 from .cli import main
 
-main()
+if __name__ == "__main__":
+    main()
