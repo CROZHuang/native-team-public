@@ -273,7 +273,8 @@ class ApplyTest(unittest.TestCase):
         options.setdefault("windows", False)
         options.setdefault("download", lambda url, path: Path(path).write_text("mcp==1.30.0\n"))
         state = options.pop("state", self.state)
-        updater.apply(state, chosen, python="py", program=self.program, say=lines.append, **options)
+        python = options.pop("python", "py")
+        updater.apply(state, chosen, python=python, program=self.program, say=lines.append, **options)
         return options["run"], lines
 
     def backups(self):
@@ -341,6 +342,33 @@ class ApplyTest(unittest.TestCase):
             self.apply(self.chosen(), run=Recorder(fail=("migrate",)), windows=True)
         windows_back = subprocess.list2cmdline(["py", "-m", "native_team", "--state", str(self.state), "update", "--ref", OLD])
         self.assertIn(windows_back, str(caught.exception))
+
+    def test_windows_migrate_failure_with_a_spaced_python_gives_powershell_commands(self):
+        self.seeded()
+        python = "C:\\Users\\A B\\v\\Scripts\\python.exe"
+        with self.assertRaises(updater.UpdateError) as caught:
+            self.apply(self.chosen(), run=Recorder(fail=("migrate",)), windows=True, python=python)
+        message = str(caught.exception)
+        retry = subprocess.list2cmdline([python, "-m", "native_team", "--state", str(self.state), "migrate"])
+        back = subprocess.list2cmdline([python, "-m", "native_team", "--state", str(self.state), "update", "--ref", OLD])
+        self.assertIn(f"& {retry}.", message)
+        self.assertIn(f"& {back}", message)
+        self.assertIn(updater.POWERSHELL_NOTE, message)
+
+    def test_a_ledger_that_cannot_be_backed_up_stops_before_pip(self):
+        rows = self.seeded()
+        run = Recorder()
+
+        def locked(store, label):
+            raise sqlite3.OperationalError("database is locked")
+
+        with unittest.mock.patch.object(updater, "verified_backup", locked):
+            with self.assertRaisesRegex(
+                updater.UpdateError, "Could not back up the ledger.*database is locked.*nothing was changed"
+            ):
+                self.apply(self.chosen(), run=run)
+        self.assertFalse(any("install" in c for c in run.commands))
+        self.assertEqual(ledger_rows(self.state), rows)
 
     def test_migrate_that_cannot_start_still_names_the_backup(self):
         self.seeded()
@@ -470,12 +498,27 @@ class LocalBuildTest(unittest.TestCase):
             present = Recorder()
             updater.pip_install("py", temp, None, local=True, run=present)
             self.assertIn("--no-build-isolation", present.commands[-1])
-            absent = Recorder(fail=("import setuptools",))
+            absent = Recorder(fail=(updater.SETUPTOOLS_PROBE,))
             updater.pip_install("py", temp, None, local=True, run=absent)
             self.assertNotIn("--no-build-isolation", absent.commands[-1])
             remote = Recorder()
             updater.pip_install("py", "https://example.invalid/a.zip", None, run=remote)
             self.assertNotIn("--no-build-isolation", remote.commands[-1])
+
+    def test_in_place_build_needs_the_pyproject_setuptools_version(self):
+        def probe(version):
+            with tempfile.TemporaryDirectory() as temp:
+                Path(temp, "setuptools.py").write_text(f"__version__ = {version!r}\n")
+                env = {**os.environ, "PYTHONPATH": temp, "PYTHONDONTWRITEBYTECODE": "1"}
+                return updater.has_setuptools(
+                    sys.executable, lambda command, **options: subprocess.run(command, env=env, **options)
+                )
+
+        for version, enough in [
+            ("76.9.9", False), ("77.0", False), ("77.0.2", False),
+            ("77.0.3", True), ("77.0.3.post1", True), ("80.9.0", True), ("100", True),
+        ]:
+            self.assertEqual(probe(version), enough, version)
 
 
 if __name__ == "__main__":

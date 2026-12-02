@@ -227,6 +227,21 @@ def module_command(python=None):
     return [str(python or sys.executable), "-m", "native_team"]
 
 
+POWERSHELL_NOTE = "(PowerShell; leave out the leading & in cmd.exe)"
+
+
+def copyable(parts, windows):
+    """A command line to paste into the platform's shell.
+
+    On Windows a quoted program path (one with spaces) only runs in PowerShell behind
+    its call operator `&`; cmd.exe takes the same line without it.
+    """
+    if not windows:
+        return shlex.join(parts)
+    command = subprocess.list2cmdline(parts)
+    return f"& {command}" if command.startswith('"') else command
+
+
 def refuse_own_launcher(argv=None, windows=None, python=None):
     """On Windows, the update cannot replace the launcher that is running it.
 
@@ -237,9 +252,9 @@ def refuse_own_launcher(argv=None, windows=None, python=None):
     windows = os.name == "nt" if windows is None else windows
     argv = sys.argv if argv is None else argv
     if windows and PureWindowsPath(argv[0]).name.lower() in ("native-team", "native-team.exe"):
-        command = subprocess.list2cmdline([*module_command(python), *argv[1:]])
-        if command.startswith('"'):
-            command = f"& {command}   (PowerShell; leave out the leading & in cmd.exe)"
+        command = copyable([*module_command(python), *argv[1:]], True)
+        if command.startswith("& "):
+            command = f"{command}   {POWERSHELL_NOTE}"
         raise UpdateError(
             f"On Windows, run the update through Python so native-team.exe can be replaced: {command}"
         )
@@ -275,11 +290,15 @@ def ensure_launcher_free(program, windows=None, rename=os.replace):
         ) from None
 
 
+# The build requirement in pyproject.toml; an older setuptools must not build in place.
+SETUPTOOLS_PROBE = (
+    "import re, setuptools, sys; "
+    "sys.exit(tuple(int(x) for x in re.findall(r'\\d+', setuptools.__version__)[:3]) < (77, 0, 3))"
+)
+
+
 def has_setuptools(python, run=subprocess.run):
-    probe = run(
-        [str(python), "-c", "import setuptools, sys; sys.exit(int(setuptools.__version__.split('.')[0]) < 77)"],
-        check=False, capture_output=True,
-    )
+    probe = run([str(python), "-c", SETUPTOOLS_PROBE], check=False, capture_output=True)
     return probe.returncode == 0
 
 
@@ -437,12 +456,14 @@ def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download
                 back = [*module_command(python), "--state", str(state), "update", "--ref", previous or ""]
             else:
                 back = [str(program), "--state", str(state), "update", "--ref", previous or ""]
-            join = subprocess.list2cmdline if windows else shlex.join
+            retry, back = copyable(command, windows), copyable(back, windows)
+            note = f" {POWERSHELL_NOTE}" if retry.startswith("& ") else ""
             raise UpdateError(
                 "The new version could not migrate the ledger. "
                 f"The copy taken before the update is {backup}. Run the migration again first, "
-                f"since a busy ledger can make it fail: {join(command)}. If it keeps failing, go back: "
-                + (join(back) if previous else "reinstall the previous version")
+                f"since a busy ledger can make it fail: {retry}. If it keeps failing, go back: "
+                + (back if previous else "reinstall the previous version")
+                + note
             )
     else:
         say(f"No ledger in {state} yet; nothing to migrate.")
@@ -452,11 +473,8 @@ def apply(state, chosen, *, pinned=False, run=subprocess.run, download=_download
         say("The notification monitor service was restarted on the new version.")
     elif monitor == "failed":
         say(f"Restart the notification monitor service yourself: systemctl --user restart {MONITOR_UNIT}")
-    else:
-        from .monitor import running
-
-        if running(state):
-            say("A notification monitor is running for this state directory; restart it to load the new version.")
+    elif running(state):
+        say("A notification monitor is running for this state directory; restart it to load the new version.")
     say("Open MCP connections keep the old code until each client reconnects (Claude Code: /mcp).")
     say("A running workbench keeps the old page until you restart `native-team ui`.")
     return 0
