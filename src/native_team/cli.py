@@ -198,6 +198,19 @@ def main():
     manifest.add_argument("--project", type=Path, required=True)
     manifest.add_argument("--paths", nargs="+", required=True)
     manifest.add_argument("--base")
+    commands.add_parser("version", help="Show the installed version, install kind and commit")
+    update = commands.add_parser(
+        "update",
+        help="Replace this installation with the newest CI-verified public commit; local data stays",
+    )
+    update.add_argument("--check", action="store_true", help="Show what would change and stop")
+    target = update.add_mutually_exclusive_group()
+    target.add_argument("--ref", help="Install this full commit SHA (it must have passed CI)")
+    target.add_argument(
+        "--from", dest="source", type=Path,
+        help="Install a local source directory or archive instead (not CI-verified)",
+    )
+    update.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     args = parser.parse_args()
     try:
         if args.command == "task-manifest":
@@ -519,6 +532,43 @@ def main():
                 print(
                     "\nTeam status does not indicate whether each terminal is online."
                 )
+        elif args.command == "version":
+            from .updater import describe, installation
+
+            print(describe(installation()))
+        elif args.command == "update":
+            from .updater import UpdateError, apply, describe, plan, refuse_unpinned_downgrade
+
+            try:
+                chosen = plan(ref=args.ref, source=args.source)
+                print(f"Installed: {describe(chosen['installed'])}")
+                if chosen["verified"]:
+                    print(f"Target: {chosen['target']} (passed the compatibility workflow)")
+                else:
+                    print(f"Target: {chosen['spec']} (local source; not CI-verified)")
+                if chosen["status"] == "diverged":
+                    print("The public history was rewritten since this installation; the target replaces it.")
+                elif chosen["status"] == "behind":
+                    print("The target is older than this installation.")
+                print("", flush=True)
+                for title in chosen["titles"][:30]:
+                    print(f"  · {title}")
+                if len(chosen["titles"]) > 30:
+                    print(f"  · … {len(chosen['titles']) - 30} more")
+                if args.check or chosen["status"] == "identical":
+                    if chosen["status"] == "identical":
+                        print("Already up to date.")
+                    return
+                refuse_unpinned_downgrade(chosen, pinned=args.ref is not None)
+                if not args.yes:
+                    if not sys.stdin.isatty():
+                        raise UpdateError("Confirm with --yes when no terminal is attached")
+                    if input("Update now? Local teams, tasks and quota readings stay. [y/N] ").strip().lower() not in ("y", "yes"):
+                        print("No changes made.")
+                        return
+                apply(args.state, chosen, pinned=args.ref is not None)
+            except (UpdateError, ValueError) as error:
+                raise TeamError(str(error)) from None
         elif args.command == "migrate":
             from .schema import migrate
 

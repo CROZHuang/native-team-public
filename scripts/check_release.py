@@ -28,7 +28,89 @@ PORTABLE_TESTS = (
     "test_workbench",
     "test_workbench_quota",
     "test_monitor_portable",
+    "test_update",
 )
+
+
+def ledger_counts(path):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        return {t: db.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in tables}
+
+
+def start_workbench(command, directory, env, log):
+    """Start the workbench and return (process, port) once it prints its loopback URL."""
+    output = log.open("wb")
+    process = subprocess.Popen(
+        [*command, "ui", "--no-open"],
+        cwd=directory,
+        env=env,
+        stdout=output,
+        stderr=subprocess.STDOUT,
+    )
+    output.close()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        started = log.read_text(encoding="utf-8", errors="replace")
+        url = re.search(r"http://127[.]0[.]0[.]1:(\d+)/", started)
+        if url:
+            return process, int(url.group(1))
+        if process.poll() is not None:
+            raise RuntimeError(f"Workbench exited during startup: {started}")
+        time.sleep(0.05)
+    process.kill()
+    raise TimeoutError("Workbench did not print a loopback URL")
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def check_update(command, state, wheel, directory, env):
+    """Update in place from the same wheel while another native-team process runs.
+
+    On Windows the running launcher cannot be deleted or overwritten, so this exercises
+    the rename-aside path. The ledger must keep every row and gain one verified backup.
+    """
+    before = ledger_counts(state / "team.sqlite3")
+    sibling, _ = start_workbench(command, directory, env, directory / "sibling.log")
+    try:
+        result = subprocess.run(
+            [*command, "update", "--from", str(wheel), "--yes"],
+            cwd=directory, env=env, timeout=600, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+        print(result.stdout, result.stderr[-4000:], sep="\n", flush=True)
+        if result.returncode != 0:
+            raise RuntimeError("native-team update failed while another process was running")
+        if "Ledger backup:" not in result.stdout:
+            raise RuntimeError("Update did not report its ledger backup")
+        if os.name == "nt" and not list(Path(command[0]).parent.glob("native-team.exe.*.old")):
+            raise RuntimeError("Update did not set the running Windows launcher aside")
+    finally:
+        stop(sibling)
+    if ledger_counts(state / "team.sqlite3") != before:
+        raise RuntimeError("Update changed the ledger's records")
+    backups = list((state / "backups").glob("before-update-*.sqlite3"))
+    if len(backups) != 1 or ledger_counts(backups[0]) != before:
+        raise RuntimeError("Update did not leave exactly one complete ledger backup")
+    version = subprocess.run(
+        [*command, "version"], cwd=directory, env=env, timeout=60,
+        capture_output=True, text=True, check=True,
+    )
+    if "install: archive" not in version.stdout:
+        raise RuntimeError(f"Unexpected install record after update: {version.stdout}")
+    # The relaunched program must still serve the workbench.
+    check_workbench(command, directory, env)
 
 
 def check_workbench(command, directory, env):
@@ -170,6 +252,7 @@ def main():
         if json.loads(rows.stdout) != []:
             raise RuntimeError("New install should list zero teams")
         check_workbench(command, root, env)
+        check_update(command, root / "研究 #100%", wheel, root, env)
         # Only the fixture modules are importable from cwd. Native Team is installed in the venv.
         run([python, "-B", "-m", "unittest", "-v", *PORTABLE_TESTS], cwd=ROOT / "tests")
     print("Installed-wheel compatibility checks passed.", flush=True)

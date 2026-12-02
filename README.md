@@ -55,6 +55,29 @@ as historical. In agy, `/usage` requests a fresh provider reading. Claude Code s
 usage windows when available. These local cards work independently of the team's
 notification monitor and quota recovery. They do not change the team's availability.
 
+### Update in place
+
+```sh
+native-team version
+native-team update --check
+native-team update
+```
+
+`update` installs the newest commit on `main` whose compatibility workflow passed on
+every platform. Teams, tasks, messages and quota readings stay in the state directory,
+which the update does not replace. Before reinstalling, it saves a verified copy of the
+ledger in `backups/before-update-…` inside that directory. The new version then runs
+its own `migrate`. `--check` lists the commits it would install and changes nothing.
+`--ref <commit>` installs a specific commit that passed the workflow, including an
+older one. `--from <directory or archive>` installs a local source without that check.
+Put `--state PATH` before the subcommand when you use a custom state directory.
+
+On Linux, an active `native-team-monitor` user service that runs this installation is
+restarted. Restart a monitor you started by hand yourself. Open conversations keep the
+previous version until their MCP connection restarts, for example `/mcp` in Claude Code.
+Conversations started afterwards use the new version. A development install made with
+`pip install -e` is not changed; update its source tree instead.
+
 ## Connect conversations
 
 Configure each participating client's native MCP settings to launch the installed `native-team` executable over stdio. Use the full executable path if the client starts outside the activated environment. Give each client its matching arguments.

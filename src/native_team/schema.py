@@ -168,6 +168,41 @@ def has_task_changes(db):
     )
 
 
+def verified_backup(store, prefix):
+    """Copy the ledger into <state>/backups while the caller holds the writer lock.
+
+    The copy uses a separate read connection, so backup() never runs on the connection
+    that holds the write transaction. It must pass SQLite's integrity check and keep
+    every table's row count, or it is removed and the error propagates.
+    """
+    directory = store.state / "backups"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    backup = directory / f"{prefix}-{int(time.time())}-{uuid.uuid4().hex[:8]}.sqlite3"
+    os.close(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    try:
+        with (
+            closing(sqlite3.connect(store.path)) as source,
+            closing(sqlite3.connect(backup)) as target,
+        ):
+            source.backup(target)
+            if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("Ledger backup integrity check failed")
+            for (table,) in source.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ):
+                quoted = '"' + table.replace('"', '""') + '"'
+                if (
+                    source.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
+                    != target.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
+                ):
+                    raise ValueError("Ledger backup record count differs")
+    except Exception:
+        backup.unlink(missing_ok=True)
+        raise
+    return backup
+
+
 def migrate(store):
     """Explicit, idempotent migration; a stable live backup precedes all DDL."""
     backup = None
@@ -188,38 +223,8 @@ def migrate(store):
             return None
         if version not in (0, VERSION):
             raise ValueError(f"Unsupported ledger schema version {version}")
-        directory = store.state / "backups"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        directory.chmod(0o700)
-        backup = (
-            directory
-            / f"before-native-team-{int(time.time())}-{uuid.uuid4().hex[:8]}.sqlite3"
-        )
-        # The writer lock above freezes changes. A separate read connection can back up WAL
-        # safely without invoking backup() on the connection holding a write transaction.
-        os.close(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        try:
-            with (
-                closing(sqlite3.connect(store.path)) as source,
-                closing(sqlite3.connect(backup)) as target,
-            ):
-                source.backup(target)
-                if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise ValueError("Migration backup integrity check failed")
-                for (table,) in source.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ):
-                    quoted = '"' + table.replace('"', '""') + '"'
-                    if (
-                        source.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
-                        != target.execute(f"SELECT count(*) FROM {quoted}").fetchone()[
-                            0
-                        ]
-                    ):
-                        raise ValueError("Migration backup record count differs")
-        except Exception:
-            backup.unlink(missing_ok=True)
-            raise
+        # The writer lock above freezes changes while a separate connection copies the WAL.
+        backup = verified_backup(store, "before-native-team")
         if version == 0:
             for statement in TABLES:
                 db.execute(statement)
