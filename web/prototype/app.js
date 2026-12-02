@@ -477,7 +477,8 @@
       : Number.isFinite(window.amount) ? t("{0}（单位未提供）", window.amount) : t("未提供余额");
     return `<li><strong>${esc(label)}</strong> · ${esc(value)}${window.stale ? ` · ${t("历史读数")}` : ""}
       ${window.applies ? `<span class="view-note">${t("用于当前模型")}</span>` : ""}
-      ${Number.isFinite(window.observed_at) ? `<small>${t("观测于 {0}", esc(source.date(window.observed_at)))}</small>` : ""}
+      ${Number.isFinite(window.observed_at) ? `<small>${t("观测于 {0}（{1}前）", esc(source.date(window.observed_at)), age(Math.max(0, Date.now() / 1000 - window.observed_at)))}</small>` : ""}
+      ${window.shared_from ? `<small>${t("读数来自同账户的 {0}", esc(window.shared_from))}</small>` : ""}
       ${Number.isFinite(window.resets_at) ? `<small>${t("预计重置：{0}", esc(source.date(window.resets_at)))}</small>` : ""}</li>`;
   }
 
@@ -581,7 +582,7 @@
         const claude = group.provider === "claude";
         const label = claude ? ({ five_hour: t("5 小时"), seven_day: t("7 天") }[window.bucket] || window.bucket) : window.bucket;
         const amount = claude && window.remaining == null ? t("未提供") : window.disabled ? t("未启用") : window.stale ? t("待刷新") : window.remaining != null ? `${Number(window.remaining.toFixed(1))}%` : window.amount != null ? t("{0}（单位未提供）", window.amount) : t("未知");
-        return `<div class="quota-window ${!window.disabled && !window.stale && window.remaining === 0 ? "quota-exhausted" : ""}"><div><strong>${esc(label)}</strong><span>${claude ? t("订阅额度剩余") : window.applies ? t("用于当前模型") : t("其他额度窗口")}</span></div><strong class="quota-amount">${esc(amount)}</strong><p>${t("预计重置：{0}", window.resets_at == null ? t("未提供") : esc(source.date(window.resets_at)))}</p>${window.names.length ? `<p class="view-note">${t("{0}来源成员：{1}{2}", window.observed == null ? "" : `${t("观测于 {0}", esc(source.date(window.observed)))}<br>`, esc(window.names.join(t("、"))), window.shared_from ? t("（会话空闲，读数来自同账户的 {0}）", esc(window.shared_from)) : "")}</p>` : ""}</div>`;
+        return `<div class="quota-window ${!window.disabled && !window.stale && window.remaining === 0 ? "quota-exhausted" : ""}"><div><strong>${esc(label)}</strong><span>${claude ? t("订阅额度剩余") : window.applies ? t("用于当前模型") : t("其他额度窗口")}</span></div><strong class="quota-amount">${esc(amount)}</strong><p>${t("预计重置：{0}", window.resets_at == null ? t("未提供") : esc(source.date(window.resets_at)))}</p>${window.names.length ? `<p class="view-note">${t("{0}来源成员：{1}{2}", window.observed == null ? "" : `${t("观测于 {0}（{1}前）", esc(source.date(window.observed)), age(Math.max(0, Date.now() / 1000 - window.observed)))}<br>`, esc(window.names.join(t("、"))), window.shared_from ? t("（会话空闲，读数来自同账户的 {0}）", esc(window.shared_from)) : "")}</p>` : ""}</div>`;
       }).join("") || `<p class="muted">${t("原生客户端尚未提供额度窗口。")}</p>`}</div></section>`).join("");
     const monitorBadge = item.monitor?.running === false ? badge(t("通知服务未运行"), "blocked") : item.monitor?.status === "unresponsive" ? badge(t("通知服务无响应"), "blocked") : item.monitor?.status === "degraded" ? badge(t("通知服务部分降级"), "pending") : item.monitor?.running === true ? badge(t("通知服务运行中"), "active") : "";
     return `<div class="section-heading panel-intro"><div><h2>${t("账户与额度")}</h2><p>${t("登录由原生客户端管理。这里自动接收额度状态，无需模型主动上报。")}</p></div><div>${monitorBadge} ${badge(collector.enabled ? t("自动采集已启用") : t("自动采集未启用"), collector.enabled ? "active" : "paused")}</div></div>

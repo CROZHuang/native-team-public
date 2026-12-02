@@ -64,6 +64,26 @@ def _monitor_warning(state):
     )
 
 
+def _age(observed_at, now=None):
+    """How long ago a native reading was taken, e.g. 「读数 12 分钟前」."""
+    if observed_at is None:
+        return ""
+    seconds = max(0, (time.time() if now is None else now) - observed_at)
+    if seconds < 60:
+        return "读数不到 1 分钟前"
+    if seconds < 3600:
+        return f"读数 {int(seconds // 60)} 分钟前"
+    if seconds < 86400:
+        return f"读数 {int(seconds // 3600)} 小时前"
+    return f"读数 {int(seconds // 86400)} 天前"
+
+
+def _expired(availability):
+    return "暂停已于 " + time.strftime(
+        "%m-%d %H:%M", time.localtime(availability["resume_after"])
+    ) + " 到期，待原生读数确认"
+
+
 def _print_claude_windows(windows):
     from .claude_quota import WINDOWS
 
@@ -80,7 +100,10 @@ def _print_claude_windows(windows):
             if reset is not None
             else ""
         )
-        print(f"    {WINDOWS[window['bucket']]}：{remaining}{suffix}")
+        origin = window.get("shared_from") or window.get("source_alias")
+        age = _age(window.get("observed_at"))
+        detail = "，".join(x for x in (age, origin and f"来自 {origin}") if x)
+        print(f"    {WINDOWS[window['bucket']]}：{remaining}{suffix}" + (f"（{detail}）" if detail else ""))
 
 
 def main():
@@ -332,8 +355,10 @@ def main():
                                 f"    {member['alias']} 已登记冷却："
                                 + availability["reason"]
                             )
+                        elif availability["resume_due"]:
+                            print(f"    {member['alias']} {_expired(availability)}")
                         continue
-                    explicit_hold = (
+                    explicit_hold = (  # an expired pause holds until its release is recorded
                         availability["status"] == "cooldown"
                         and availability["recorded_by"] != RECORDER
                     )
@@ -345,18 +370,24 @@ def main():
                         )
                         if availability["held"]:
                             print("    已登记冷却：" + availability["reason"])
+                        elif availability["resume_due"]:
+                            print("    " + _expired(availability))
                     else:
                         print(
                             f"  {member['alias']} · {data['account']} · {data['model'] or '模型未知'}"
+                            + f"（{_age(data.get('observed_at'))}）"
                         )
                         posture = (
                             "cooldown"
                             if availability["held"]
+                            else "expired"
+                            if availability["resume_due"]
                             else availability["posture"]
                         )
                         print(
                             "    状态："
                             + {
+                                "expired": _expired(availability),
                                 "cooldown": "冷却中",
                                 "conserve": "节约额度",
                                 "normal": "可尝试继续；额度待确认"
@@ -371,7 +402,12 @@ def main():
                         print("    自动续跑：" + recovery["detail"])
                     elif explicit_hold and watches is not None:
                         print(
-                            "    自动续跑：保留人工或原生会话设置的冷却；不自动覆盖。"
+                            "    自动续跑："
+                            + (
+                                "人工暂停已到期；等待到期后的原生额度读数解除暂停。"
+                                if availability["resume_due"]
+                                else "保留人工或原生会话设置的冷却；不自动覆盖。"
+                            )
                         )
                     eligible = (
                         not recovery
@@ -430,7 +466,16 @@ def main():
                             if window.get("remaining") is None
                             else f"{window['remaining']:g}%"
                         )
-                        print(f"    {window['bucket']}: {remaining}")
+                        borrowed = window.get("shared_from")
+                        own = window.get("observed_at")
+                        detail = (
+                            f"（{_age(own)}，来自 {borrowed}）"
+                            if borrowed
+                            else f"（{_age(own)}）"
+                            if own is not None and own != data.get("observed_at")
+                            else ""
+                        )
+                        print(f"    {window['bucket']}: {remaining}{detail}")
                 print(
                     "原生快照不预留额度；同一账户的数字不能相加。到达重置时间后仍需验证恢复。"
                 )

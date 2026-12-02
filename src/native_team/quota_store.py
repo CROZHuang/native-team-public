@@ -4,6 +4,7 @@ Automatic messages are labelled as monitor observations, never as peer reports.
 No task ownership, vote, receipt, login or native conversation is changed here.
 """
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -206,6 +207,144 @@ def _fill_from_account(view, peers, now):
         applicable = [w for w in view["windows"] if w.get("applies", True)]
         view["stale"] = bool(applicable) and all(w["stale"] for w in applicable)
         view["shared_account"] = True
+
+
+def evidence_fingerprint(source):
+    """What a reading says, without delivery bookkeeping (received time, repaints).
+
+    Stored in native_quota_policy.blocking_source for normal and conserve postures, where
+    that column is otherwise unused (it names the blocking source only for cooldown).
+    """
+    meta = json.loads(source["snapshot"])
+    windows = sorted(
+        (
+            json.dumps(
+                [
+                    w.get("bucket"),
+                    w.get("remaining"),
+                    w.get("resets_at"),
+                    bool(w.get("blocked")),
+                    bool(w.get("disabled")),
+                    w.get("group"),
+                    w.get("model"),
+                ]
+            )
+            for w in meta.get("windows") or []
+        )
+    )
+    payload = json.dumps(
+        [
+            source["source_id"],
+            source["account_key"],
+            source["model"],
+            source["observed_at"],
+            meta.get("ordinary_allowed"),
+            windows,
+        ]
+    )
+    return "evidence:" + hashlib.sha256(payload.encode()).hexdigest()[:32]
+
+
+def retained_posture(row, prior, related, stamp):
+    """Whether a member keeps its last normal or conserve posture while no reading is fresh.
+
+    Age alone must not turn a known posture into "unknown" (and back, with another notice).
+    The posture stays only while the reading that set it is still the newest relevant one
+    and still says the same thing (evidence_fingerprint: source, account, model, time,
+    permission, windows), on the member's verified association and current model. A newer
+    reading, or one with the same time but another identity or content, breaks that
+    continuity: "unknown" until fresh evidence. Delivery bookkeeping does not: agy repaints
+    an unchanged status line with a new received time, and that stays one posture. It
+    also holds only while every window that reading reported has a known reset still
+    ahead. Without a reset horizon it is only a last-known value.
+    """
+    if (
+        not prior
+        or prior["posture"] not in {"normal", "conserve"}
+        or row["association"] != "verified"
+    ):
+        return False
+    readings = [
+        r for r in related if r["observed_at"] <= stamp and r["model"] == row["model"]
+    ]
+    if not readings:
+        return False
+    newest = max(r["observed_at"] for r in readings)
+    if newest != prior["evidence_at"]:
+        return False  # a newer relevant reading supersedes the posture's evidence
+    # One collector batch gives every session of an account the same time: among all
+    # readings tied there, the posture's own evidence must still be present unchanged.
+    latest = next(
+        (
+            r
+            for r in readings
+            if r["observed_at"] == newest
+            and evidence_fingerprint(r) == prior["blocking_source"]
+        ),
+        None,
+    )
+    if latest is None:
+        return False  # the same time with another identity or content
+    known = [
+        w
+        for w in source_view(latest, now=stamp)["windows"]
+        if applicable(w, row["provider"], row["model"]) and w.get("remaining") is not None
+    ]
+    return bool(known) and all(
+        w.get("resets_at") is not None and w["resets_at"] > stamp for w in known
+    )
+
+
+def expired_release_evidence(row, sources, related, stamp):
+    """Whether fresh native evidence ends a pause whose own end has passed, per window.
+
+    Every applicable window follows its newest fresh reading across the member and its
+    verified account, as the workbench shows it: a newer reading of one window says nothing
+    about another, so a fresh block stays until that window is read again. At equal times
+    the more restrictive reading wins, whatever order the reports arrived in. Codex needs
+    every newest report to allow ordinary use; other providers need a reported remainder.
+    The deciding readings must include one taken after the end (related).
+    Returns (newest source, its metadata, the current windows) or None.
+    """
+    if not related:
+        return None
+    latest = {}
+    for source in sources:
+        name = json.loads(source["snapshot"]).get("source")
+        for w in source_view(source, now=stamp)["windows"]:
+            if not applicable(w, row["provider"], row["model"]) or w["stale"]:
+                continue
+            # Each window keeps the time and source of the reading it came from.
+            w = {**w, "observed_at": w.get("observed_at", source["observed_at"]), "source": name}
+            held = latest.get(w["bucket"])
+            if not held or source["observed_at"] > held[0]:
+                latest[w["bucket"]] = (source["observed_at"], w)
+            elif source["observed_at"] == held[0]:
+                # Equal times: every veto counts (a block is not a percentage), then the
+                # lower remainder; the order the reports arrived in never matters.
+                merged = {**held[1], "blocked": bool(held[1].get("blocked") or w.get("blocked"))}
+                known = [
+                    x["remaining"] for x in (held[1], w) if x.get("remaining") is not None
+                ]
+                if known:
+                    merged["remaining"] = min(known)
+                latest[w["bucket"]] = (held[0], merged)
+    windows = [w for _, w in latest.values()]
+    if any(w.get("blocked") or w.get("remaining") == 0 for w in windows):
+        return None
+    newest_at = max(r["observed_at"] for r in sources)
+    newest = [r for r in sources if r["observed_at"] == newest_at]
+    metas = [json.loads(r["snapshot"]) for r in newest]
+    if row["provider"] == "codex":
+        if any(meta.get("ordinary_allowed") is not True for meta in metas):
+            return None
+    else:
+        after = min(r["observed_at"] for r in related)
+        if not any(
+            w.get("remaining") is not None and at >= after for at, w in latest.values()
+        ):
+            return None
+    return newest[0], metas[0], windows
 
 
 def hold_window(db, member_id, availability):
@@ -618,6 +757,17 @@ class QuotaStore:
                     and r["provider"] == row["provider"]
                     and r["association"] == "verified"
                 ]
+                # The newest fresh reading of each window wins (as the workbench shows it):
+                # an older low value of a window that has since been read again is superseded.
+                newest = {}
+                for r in related:
+                    if r["observed_at"] > stamp or stamp - r["observed_at"] >= FRESH_SECONDS:
+                        continue
+                    for w in source_view(r, now=stamp)["windows"]:
+                        if applicable(w, row["provider"], row["model"]) and not w["stale"]:
+                            newest[w["bucket"]] = max(
+                                newest.get(w["bucket"], r["observed_at"]), r["observed_at"]
+                            )
                 for candidate in sorted(
                     related, key=lambda r: r["observed_at"], reverse=True
                 ):
@@ -663,15 +813,18 @@ class QuotaStore:
                         else bool(candidate_known)
                         and all(w["remaining"] > 0 for w in candidate_known)
                     )
+                    current = [
+                        w
+                        for w in candidate_known
+                        if newest.get(w["bucket"]) == candidate["observed_at"]
+                    ]
                     if (
                         not blocked
                         and candidate_positive
-                        and candidate_known
-                        and min(w["remaining"] for w in candidate_known) <= threshold
+                        and current
+                        and min(w["remaining"] for w in current) <= threshold
                     ):
-                        if not known or min(
-                            w["remaining"] for w in candidate_known
-                        ) < min(
+                        if not known or min(w["remaining"] for w in current) < min(
                             w["remaining"]
                             for w in known
                             if w.get("remaining") is not None
@@ -682,7 +835,7 @@ class QuotaStore:
                                 candidate_meta,
                                 candidate_view,
                             )
-                            known = candidate_known
+                            known = current
                 if prior and prior["posture"] == "cooldown" and not blocked:
                     # A cached positive value from another window cannot clear a zero.
                     # Recovery must come from the native source that established it.
@@ -765,6 +918,8 @@ class QuotaStore:
                         if posture == "conserve"
                         else "原生客户端提供了当前可用额度；这不代表会话在线。"
                     )
+                elif not fresh and retained_posture(row, prior, related, stamp):
+                    continue  # an aging reading keeps its posture until its window resets
                 else:
                     posture, reason = (
                         "unknown",
@@ -794,12 +949,22 @@ class QuotaStore:
                         set(blocking_windows)
                         | set(json.loads(prior["blocking_windows"]))
                     )
+                source_key = (
+                    evidence_row["source_id"]
+                    if blocked
+                    else prior["blocking_source"]
+                    if prior and posture == "cooldown"
+                    else evidence_fingerprint(evidence_row)
+                    if posture in {"normal", "conserve"}
+                    else None
+                )
                 changed = not prior or (
                     prior["posture"],
                     prior["reason"],
                     prior["resets_at"],
                     prior["evidence_at"],
-                ) != (posture, reason, reset, evidence)
+                    prior["blocking_source"],
+                ) != (posture, reason, reset, evidence, source_key)
                 if not changed:
                     continue
                 revision = prior["revision"] + 1 if prior else 1
@@ -815,11 +980,7 @@ class QuotaStore:
                         reset,
                         stamp,
                         evidence,
-                        evidence_row["source_id"]
-                        if blocked
-                        else prior["blocking_source"]
-                        if prior and posture == "cooldown"
-                        else None,
+                        source_key,
                         revision,
                         json.dumps(blocking_windows),
                     ),
@@ -889,31 +1050,37 @@ class QuotaStore:
                             "account_key": row["account_key"],
                         }
                     )
-            transitions.extend(self._release_window_holds(db, rows, stamp, threshold))
+            transitions.extend(self._release_holds(db, rows, stamp, threshold))
             self._notify(db, transitions)
         return transitions
 
-    def _release_window_holds(self, db, rows, stamp, threshold):
-        """End an explicit hold early once the provider reports that its window has reset.
+    def _release_holds(self, db, rows, stamp, threshold):
+        """End an explicit hold once fresh native evidence shows work can continue.
 
-        The hold must be bound to a window (hold_window), and the automatic policy must not
-        hold the member in cooldown itself: that one clears only through the native source
-        that reported the exhaustion. The evidence is the freshest verified reading of the
-        same provider, from this member or any enrolled source on its verified account (as
-        the workbench shows it), observed after the hold was recorded: that window now
-        resets after the hold's resume time, and the reading allows work (Codex: ordinary
-        use allowed; others: a positive remainder with no exhausted applicable window).
-        After the release the record is the monitor's, like any member that was never held.
+        Two kinds, both never for a hold the monitor recorded itself:
+        - A held pause bound to a window (hold_window) ends early once the provider reports
+          that this window has reset.
+        - A pause whose own end has passed (resume_due) ends once a reading taken at or after
+          that end shows the member's applicable windows allow work. Until then the record
+          keeps saying it expired; an expired timer alone never makes a member ready.
+        Neither clears while the automatic policy holds the member in cooldown: that one
+        clears only through the native source that reported the exhaustion. The evidence is
+        the freshest verified reading of the same provider, from this member or any enrolled
+        source on its verified account (as the workbench shows it), observed after the hold
+        was recorded. It must allow work (Codex: ordinary use allowed; others: a positive
+        remainder with no exhausted applicable window). Indefinite holds stay. After the
+        release the record is the monitor's, like any member that was never held.
         """
         released = []
         for row in rows:
             availability = read_availability(db, row["member_id"], now=stamp)
-            if not availability["held"] or availability["recorded_by"] == RECORDER:
+            if availability["status"] != "cooldown" or availability["recorded_by"] == RECORDER:
                 continue
             if row["association"] != "verified":
                 continue
-            bucket = hold_window(db, row["member_id"], availability)
-            if bucket is None:
+            expired = availability["resume_due"]
+            bucket = None if expired else hold_window(db, row["member_id"], availability)
+            if not expired and bucket is None:
                 continue
             policy = db.execute(
                 "SELECT posture FROM native_quota_policy WHERE member_id=?",
@@ -921,7 +1088,12 @@ class QuotaStore:
             ).fetchone()
             if policy and policy["posture"] == "cooldown":
                 continue
-            related = [
+            since = (
+                max(availability["updated"], availability["resume_after"])
+                if expired
+                else availability["updated"]
+            )
+            sources = [  # every fresh verified reading of this member or its account
                 r
                 for r in db.execute(
                     "SELECT * FROM native_quota_sources WHERE provider=? AND association='verified'",
@@ -931,9 +1103,30 @@ class QuotaStore:
                     r["member_id"] == row["member_id"]
                     or (row["account_key"] and r["account_key"] == row["account_key"])
                 )
-                and availability["updated"] < r["observed_at"] <= stamp
+                and r["observed_at"] <= stamp
                 and stamp - r["observed_at"] < FRESH_SECONDS
             ]
+            related = [  # those taken after the hold was recorded (and after its end)
+                r
+                for r in sources
+                if (since <= r["observed_at"] if expired else since < r["observed_at"])
+                and availability["updated"] < r["observed_at"]
+            ]
+            if expired:
+                evidence = expired_release_evidence(row, sources, related, stamp)
+                if evidence is None:
+                    continue
+                candidate, meta, windows = evidence
+                reported = [w for w in windows if w.get("remaining") is not None]
+                window = (
+                    min(reported, key=lambda w: w["remaining"])
+                    if reported
+                    else windows[0]
+                    if windows
+                    else {}
+                )
+                bucket = window.get("bucket", "额度")
+                related = []  # decided above
             evidence = None
             for candidate in sorted(related, key=lambda r: r["observed_at"], reverse=True):
                 view = source_view(candidate, now=stamp)
@@ -944,43 +1137,50 @@ class QuotaStore:
                 if any(w["bucket"] == bucket for w in windows):
                     evidence = (candidate, json.loads(candidate["snapshot"]), windows)
                     break  # decide on the freshest report of this window only
-            if evidence is None:
+            if expired:
+                pass  # evidence, windows and bucket were decided per bucket above
+            elif evidence is None:
                 continue
-            candidate, meta, windows = evidence
-            window = next(w for w in windows if w["bucket"] == bucket)
-            if (
-                window.get("resets_at") is None
-                or window["resets_at"] <= availability["resume_after"] + WINDOW_MATCH_SECONDS
-                or any(w.get("blocked") or w.get("remaining") == 0 for w in windows)
-                or (row["provider"] == "codex" and meta.get("ordinary_allowed") is not True)
-                or (row["provider"] != "codex" and not (window.get("remaining") or 0) > 0)
-            ):
-                continue
+            else:
+                candidate, meta, windows = evidence
+                window = next(w for w in windows if w["bucket"] == bucket)
+                if (
+                    window.get("resets_at") is None
+                    or window["resets_at"] <= availability["resume_after"] + WINDOW_MATCH_SECONDS
+                    or any(w.get("blocked") or w.get("remaining") == 0 for w in windows)
+                    or (row["provider"] == "codex" and meta.get("ordinary_allowed") is not True)
+                    or (row["provider"] != "codex" and not (window.get("remaining") or 0) > 0)
+                ):
+                    continue
             remaining = window.get("remaining")
             known = [w["remaining"] for w in windows if w.get("remaining") is not None]
             posture = "conserve" if known and min(known) <= threshold else "normal"
+            ends = time.strftime("%m-%d %H:%M", time.localtime(availability["resume_after"]))
+            left = f"剩余 {remaining:g}%" if remaining is not None else "允许继续使用"
             reason = (
-                f"原生客户端报告 {bucket} 已进入新的额度窗口"
+                f"{availability['recorded_by']} 记录的暂停已于 {ends} 到期；"
+                f"原生客户端报告 {bucket} {left}，已恢复为可用。"
+                if expired
+                else f"原生客户端报告 {bucket} 已进入新的额度窗口"
                 + (f"（剩余 {remaining:g}%）" if remaining is not None else "")
-                + f"；{availability['recorded_by']} 记录的暂停原定到 "
-                + time.strftime("%m-%d %H:%M", time.localtime(availability["resume_after"]))
-                + "，现提前结束。"
+                + f"；{availability['recorded_by']} 记录的暂停原定到 {ends}，现提前结束。"
             )
             observations = validate_observations(
                 [
                     {
-                        "source": meta["source"],
+                        "source": w.get("source") or meta["source"],
                         "scope": "window",
                         "bucket": w["bucket"],
-                        "observed_at": candidate["observed_at"],
-                        "expires_at": candidate["observed_at"] + FRESH_SECONDS,
+                        "observed_at": seen,
+                        "expires_at": seen + FRESH_SECONDS,
                         "remaining": w.get("remaining"),
                         "unit": "percent" if w.get("remaining") is not None else None,
                         "resets_at": w.get("resets_at")
-                        if w.get("resets_at") and w["resets_at"] > candidate["observed_at"]
+                        if w.get("resets_at") and w["resets_at"] > seen
                         else None,
                     }
                     for w in windows
+                    for seen in [w.get("observed_at") or candidate["observed_at"]]
                 ][:8],
                 max(stamp, candidate["observed_at"]),
             )
