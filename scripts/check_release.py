@@ -75,34 +75,58 @@ def stop(process):
         process.wait(timeout=5)
 
 
-def check_update(command, state, wheel, directory, env):
-    """Update in place from the same wheel while another native-team process runs.
+def run_update(command, wheel, directory, env):
+    return subprocess.run(
+        [*command, "update", "--from", str(wheel), "--yes"],
+        cwd=directory, env=env, timeout=600, capture_output=True, text=True,
+        encoding="utf-8", errors="replace",
+    )
 
-    On Windows the running launcher cannot be deleted or overwritten, so this exercises
-    the rename-aside path. The ledger must keep every row and gain one verified backup.
-    """
-    before = ledger_counts(state / "team.sqlite3")
-    sibling, _ = start_workbench(command, directory, env, directory / "sibling.log")
+
+def update_beside(sibling_command, update_command, wheel, directory, env):
+    """Run an update while another Native Team process (a workbench) keeps running."""
+    sibling, _ = start_workbench(sibling_command, directory, env, directory / "sibling.log")
     try:
-        result = subprocess.run(
-            [*command, "update", "--from", str(wheel), "--yes"],
-            cwd=directory, env=env, timeout=600, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-        )
+        result = run_update(update_command, wheel, directory, env)
         print(result.stdout, result.stderr[-4000:], sep="\n", flush=True)
-        if result.returncode != 0:
-            tail = (result.stderr.strip() or result.stdout.strip())[-1200:]
-            raise RuntimeError(f"native-team update failed while another process was running: {tail}")
-        if "Ledger backup:" not in result.stdout:
-            raise RuntimeError("Update did not report its ledger backup")
-        if os.name == "nt" and not list(Path(command[0]).parent.glob("native-team.exe.*.old")):
-            raise RuntimeError("Update did not set the running Windows launcher aside")
+        return result
     finally:
         stop(sibling)
+
+
+def check_update(command, module, state, wheel, directory, env):
+    """Update in place from the same wheel while another native-team process runs.
+
+    POSIX replaces the launcher under running processes. Windows cannot: a process
+    started from native-team.exe keeps that file open. There the update must refuse
+    cleanly from the launcher and beside a launcher-started process, and succeed when
+    the long-running process was started with `python -m native_team`.
+    The ledger must keep every row and gain exactly one verified backup.
+    """
+    before = ledger_counts(state / "team.sqlite3")
+    backups = state / "backups"
+    if os.name == "nt":
+        refused = run_update(command, wheel, directory, env)
+        if refused.returncode == 0 or "-m native_team" not in refused.stderr:
+            raise RuntimeError(f"Update from native-team.exe was not refused: {refused.stderr[-600:]}")
+        held = update_beside(command, module, wheel, directory, env)
+        if held.returncode == 0 or "in use by another process" not in held.stderr:
+            raise RuntimeError(f"Update beside a running native-team.exe did not stop: {held.stderr[-600:]}")
+        if list(backups.glob("before-update-*.sqlite3")):
+            raise RuntimeError("A refused update still wrote a ledger backup")
+        sibling_command, update_command = module, module
+    else:
+        sibling_command, update_command = command, command
+    result = update_beside(sibling_command, update_command, wheel, directory, env)
+    if result.returncode != 0:
+        tail = (result.stderr.strip() or result.stdout.strip())[-1200:]
+        raise RuntimeError(f"native-team update failed while another process was running: {tail}")
+    if "Ledger backup:" not in result.stdout:
+        raise RuntimeError("Update did not report its ledger backup")
     if ledger_counts(state / "team.sqlite3") != before:
         raise RuntimeError("Update changed the ledger's records")
-    backups = list((state / "backups").glob("before-update-*.sqlite3"))
-    if len(backups) != 1 or ledger_counts(backups[0]) != before:
+    made = list(backups.glob("before-update-*.sqlite3"))
+    if len(made) != 1 or ledger_counts(made[0]) != before:
         raise RuntimeError("Update did not leave exactly one complete ledger backup")
     version = subprocess.run(
         [*command, "version"], cwd=directory, env=env, timeout=60,
@@ -110,9 +134,14 @@ def check_update(command, state, wheel, directory, env):
     )
     if "install: archive" not in version.stdout:
         raise RuntimeError(f"Unexpected install record after update: {version.stdout}")
+    through_python = subprocess.run(
+        [*module, "version"], cwd=directory, env=env, timeout=60,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+    )
+    if through_python.stdout != version.stdout:
+        raise RuntimeError("`python -m native_team` does not match the installed command")
     # The relaunched program must still serve the workbench.
     check_workbench(command, directory, env)
-
 
 def check_workbench(command, directory, env):
     log = directory / "startup.log"
@@ -253,7 +282,8 @@ def main():
         if json.loads(rows.stdout) != []:
             raise RuntimeError("New install should list zero teams")
         check_workbench(command, root, env)
-        check_update(command, root / "研究 #100%", wheel, root, env)
+        module = [str(python), "-m", "native_team", "--state", str(root / "研究 #100%")]
+        check_update(command, module, root / "研究 #100%", wheel, root, env)
         # Only the fixture modules are importable from cwd. Native Team is installed in the venv.
         tests = subprocess.run(
             [python, "-B", "-m", "unittest", "-v", *PORTABLE_TESTS],
