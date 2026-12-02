@@ -2,6 +2,7 @@ import json
 from contextlib import closing
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import patch
 import uuid
 
 from native_team.peers import PeerStore
-from native_team.schema import migrate
+from native_team.schema import VERSION, LedgerTooNew, migrate
 from native_team.store import Store, TeamError
 
 
@@ -50,6 +51,235 @@ class PeerFixture(unittest.TestCase):
             actor, self.team["id"], result["team"]["epoch"], result["cursor"]
         )
         return result
+
+
+
+class NewerLedgerTests(PeerFixture):
+    """A ledger upgraded by newer code stops older code before any read or write."""
+
+    def setUp(self):
+        super().setUp()
+        self.peers.sync(self.members["code2"], self.team["id"])  # leaves unread notices
+        with closing(sqlite3.connect(self.store.path)) as db:  # what a newer migrate leaves
+            db.execute("ALTER TABLE events RENAME TO events_v2")
+            db.execute(f"PRAGMA user_version={VERSION + 1}")
+
+    def ledger(self):
+        with closing(sqlite3.connect(self.store.path)) as db:
+            return list(db.iterdump()), db.execute("PRAGMA user_version").fetchone()[0]
+
+    def test_an_already_open_connection_changes_nothing_and_asks_for_a_restart(self):
+        from native_team.availability import Availability
+        from native_team.inspection import list_teams
+        from native_team.outbox import Outbox
+
+        before = self.ledger()
+        checks = {  # self.store was opened before the upgrade, like a running MCP server
+            "receive": lambda: self.store.receive(self.members["code2"]),
+            "status": lambda: self.store.status(self.members["agy1"]),
+            "overview": lambda: self.peers.overview(self.members["agy1"]),
+            "list_teams": lambda: list_teams(self.store.state),
+            "recipients": lambda: Outbox(self.store).recipients(),
+            "notice": lambda: Outbox(self.store).reserve_notice(self.members["code2"]),
+            "availability": lambda: Availability(self.store).get(self.members["agy1"]),
+        }
+        for name, check in checks.items():
+            with self.subTest(name), self.assertRaisesRegex(LedgerTooNew, "Restart it"):
+                check()
+        self.assertEqual(self.ledger(), before)
+
+    def test_a_raw_snapshot_reader_is_refused_too(self):
+        from native_team.inspection import readonly_snapshot
+
+        with self.assertRaisesRegex(LedgerTooNew, "Restart it"):
+            with readonly_snapshot(self.store.state):
+                pass
+
+    def test_a_migrate_that_wins_the_writer_lock_first_is_still_seen(self):
+        path = self.store.path
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(f"PRAGMA user_version={VERSION}")
+            db.execute("ALTER TABLE events_v2 RENAME TO events")
+
+        class Racing(Store):
+            armed = False
+
+            def connect(self):
+                db = super().connect()  # passes the check at version 1
+                if self.armed:
+                    self.armed = False
+                    with closing(sqlite3.connect(path)) as other:  # then the upgrade commits
+                        other.execute(f"PRAGMA user_version={VERSION + 1}")
+                return db
+
+        racing = Racing(self.store.state)
+        racing.armed = True
+        with self.assertRaises(LedgerTooNew):
+            with racing.transaction() as db:
+                db.execute("UPDATE members SET last_seen=0")
+        with closing(sqlite3.connect(path)) as db:
+            self.assertNotIn(0, [r[0] for r in db.execute("SELECT last_seen FROM members")])
+
+    def test_a_new_process_on_an_intact_newer_ledger_fails_at_startup(self):
+        state = self.root / "intact"
+        shutil.copytree(self.store.state, state)
+        with closing(sqlite3.connect(state / "team.sqlite3")) as db:
+            db.execute("ALTER TABLE events_v2 RENAME TO events")  # every old table, version 2
+        with self.assertRaisesRegex(LedgerTooNew, "Restart it"):
+            Store(state)  # an MCP server or monitor refuses to start, not to its first call
+
+    def test_both_wait_modes_report_the_newer_ledger(self):
+        from native_team.waiting import pending
+
+        for mode in ("actionable", "recovery"):
+            with self.subTest(mode), self.assertRaisesRegex(LedgerTooNew, "Restart it"):
+                pending(self.store.path, str(self.root), "agy1", mode)
+
+    def test_workbench_asks_for_its_own_restart(self):
+        from native_team.workbench_data import SchemaError, directory
+
+        with self.assertRaisesRegex(SchemaError, "重新启动工作台"):
+            directory(self.store.state)
+
+    def test_older_migrate_and_store_leave_tables_version_and_backups_unchanged(self):
+        before = self.ledger()
+        backups = set((self.store.state / "backups").iterdir())
+        with self.assertRaisesRegex(LedgerTooNew, "native-team update"):
+            migrate(Store(self.store.state))  # what `native-team migrate` runs
+        with self.assertRaises(LedgerTooNew):
+            migrate(self.store)
+        self.assertEqual(self.ledger(), before)  # no `events` table recreated
+        self.assertEqual(set((self.store.state / "backups").iterdir()), backups)
+
+    def test_schema_version_changes_only_with_a_restart_plan(self):
+        # Code from before 2026-12-02 reads any other version as "not migrated": no teams,
+        # no team wake-ups. Additive changes keep VERSION and use has_* checks; change this
+        # only together with a plan to restart every running Native Team process.
+        self.assertEqual(VERSION, 1)
+
+
+class Interposed:
+    """A connection that runs `before` once, just before the first statement `point` matches."""
+
+    def __init__(self, db, point, before, fired):
+        self._db, self._point, self._before, self._fired = db, point, before, fired
+
+    def _maybe(self, sql, script):
+        if not self._fired and self._point(sql.lstrip(), script):
+            self._fired.append(sql.lstrip()[:30])
+            self._before()
+
+    def execute(self, sql, *args):
+        self._maybe(sql, False)
+        return self._db.execute(sql, *args)
+
+    def executescript(self, sql):
+        self._maybe(sql, True)
+        return self._db.executescript(sql)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+def interposing(state, point, before, **options):
+    """Open a Store whose connections let another writer commit at one exact point."""
+    fired = []
+
+    class Interposing(Store):
+        def connect(self):
+            return Interposed(super().connect(), point, before, fired)
+
+    try:
+        return Interposing(state, **options), fired
+    except LedgerTooNew as error:
+        error.fired = fired
+        raise
+
+
+def upgrade(path, *, rename=None, create=None):
+    """What a newer migrate commits from another process."""
+    with closing(sqlite3.connect(path, isolation_level=None)) as other:
+        if rename:
+            other.execute(f"ALTER TABLE {rename} RENAME TO {rename}_v2")
+        if create:
+            other.execute(f"CREATE TABLE {create}(x)")
+        other.execute(f"PRAGMA user_version={VERSION + 1}")
+
+
+def tables(path):
+    with closing(sqlite3.connect(path)) as db:
+        names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return names, db.execute("PRAGMA user_version").fetchone()[0]
+
+
+class LedgerUpgradeRaceTests(PeerFixture):
+    """A newer migrate that commits at any point: older code never writes after it."""
+
+    def test_store_setup_decides_and_creates_tables_under_one_writer_lock(self):
+        points = {  # (ledger, point, upgrade)
+            "before WAL": ("current", lambda sql, script: sql.startswith("PRAGMA journal_mode")),
+            "before the table check": ("current", lambda sql, script: sql.startswith("SELECT name FROM sqlite_master")),
+            "right before the DDL": ("new", lambda sql, script: script or sql.startswith("BEGIN IMMEDIATE")),
+        }
+        for name, (ledger, point) in points.items():
+            for allow_newer in (False, True):
+                with self.subTest(name, allow_newer=allow_newer):
+                    state = self.root / f"race-{len(name)}-{allow_newer}"
+                    path = state / "team.sqlite3"
+                    if ledger == "current":
+                        shutil.copytree(self.store.state, state)
+                        change = {"rename": "events"}
+                    else:
+                        state.mkdir()
+                        change = {"create": "future"}
+
+                    def before(path=path, change=change):
+                        upgrade(path, **change)
+                    if allow_newer:
+                        _, fired = interposing(state, point, before, allow_newer=True)
+                    else:
+                        with self.assertRaises(LedgerTooNew) as raised:
+                            interposing(state, point, before)
+                        fired = raised.exception.fired
+                    self.assertTrue(fired)
+                    names, version = tables(path)
+                    self.assertEqual(version, VERSION + 1)
+                    self.assertNotIn("events", names)  # nothing created after the upgrade
+                    if ledger == "new":
+                        self.assertEqual(names, {"future"})
+
+    def test_readers_check_the_version_inside_their_own_snapshot(self):
+        from native_team.availability import Availability
+        from native_team.outbox import Outbox
+        from native_team.recovery import Recovery
+
+        readers = {
+            "availability": lambda store: Availability(store).get(self.members["agy1"]),
+            "recovery": lambda store: Recovery(store).reconcile(),
+            "recipients": lambda store: Outbox(store).recipients(),
+            "notice": lambda store: Outbox(store).reserve_notice(self.members["code2"]),
+            "watch_work": lambda store: store.watch_work(self.members["code2"]),
+        }
+        path = self.store.path
+        for name, read in readers.items():
+            with self.subTest(name):
+                with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                    db.execute(f"PRAGMA user_version={VERSION}")
+                store, fired = interposing(
+                    self.store.state, lambda sql, script: sql == "BEGIN", lambda: upgrade(path)
+                )
+                with self.assertRaisesRegex(LedgerTooNew, "Restart it"):
+                    read(store)  # the upgrade lands between connect() and the snapshot
+                self.assertTrue(fired)
+
+    def test_a_reader_finishes_on_its_pre_upgrade_snapshot(self):
+        with self.store.readonly() as db:
+            upgrade(self.store.path, rename="events")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], VERSION)
+            self.assertIsNotNone(
+                db.execute("SELECT 1 FROM sqlite_master WHERE name='events'").fetchone()
+            )
+        self.assertEqual(tables(self.store.path)[1], VERSION + 1)
 
 
 class FlatTeamTests(PeerFixture):

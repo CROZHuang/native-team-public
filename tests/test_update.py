@@ -309,6 +309,41 @@ class ApplyTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT alias FROM members").fetchall(), [("codex-probe",)])
         self.assertEqual(ledger_rows(self.state), rows)
         self.assertTrue(any("Ledger backup" in line for line in lines))
+        self.assertFalse(any("schema changed" in line for line in lines))
+
+    def test_a_schema_change_during_migrate_asks_every_process_to_restart(self):
+        self.seeded()
+        recorder = Recorder()
+
+        def run(command, check=False, **options):
+            if str(command[-1]) == "migrate":  # stands in for a newer migrate
+                with closing(sqlite3.connect(self.state / "team.sqlite3")) as db:
+                    db.execute("PRAGMA user_version=2")
+            return recorder(command, check=check, **options)
+
+        _, lines = self.apply(self.chosen(), run=run)
+        self.assertTrue(any("schema changed from 1 to 2" in line for line in lines), lines)
+
+    def test_update_still_backs_up_and_replaces_older_code_on_a_newer_ledger(self):
+        self.seeded()
+        with closing(sqlite3.connect(self.state / "team.sqlite3")) as db:
+            db.execute("ALTER TABLE events RENAME TO events_v2")
+            db.execute("PRAGMA user_version=2")
+        run, lines = self.apply(self.chosen())
+        self.assertEqual(len(self.backups()), 1)
+        self.assertEqual(run.commands[-1][-1], "migrate")
+        with closing(sqlite3.connect(self.state / "team.sqlite3")) as db:
+            names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertNotIn("events", names)  # the backup step added nothing
+
+    def test_an_unreadable_schema_only_skips_the_notice(self):
+        self.assertIsNone(updater.ledger_schema(self.root))  # no ledger there
+        self.seeded()
+        with unittest.mock.patch.object(updater, "ledger_schema", lambda state: None):
+            _, lines = self.apply(self.chosen())
+        self.assertFalse(any("schema changed" in line for line in lines))
+        self.assertTrue(any("updated to" in line for line in lines))
 
     def test_failed_download_writes_no_backup_and_installs_nothing(self):
         self.seeded()

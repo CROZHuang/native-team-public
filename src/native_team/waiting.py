@@ -17,7 +17,7 @@ import time
 
 from .checkouts import project_path
 from .schema import available
-from .store import TeamError, conversation_uuid
+from .store import TeamError, check_ledger_version, conversation_uuid
 from .availability import parse_resume_after, read_availability
 from .recovery import RECEIPT_GRACE, process_instance, read_recovery, recovery_signal
 
@@ -52,6 +52,7 @@ def _pending(path, project, alias, mode):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
+        check_ledger_version(db)  # every mode, before any read
         member = db.execute(
             "SELECT id,provider,native_id FROM members WHERE project=? AND alias=?",
             (project, alias),
