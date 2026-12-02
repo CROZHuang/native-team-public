@@ -1,3 +1,4 @@
+import re
 import time
 from contextlib import closing
 
@@ -30,6 +31,7 @@ class QuotaFixture(PeerFixture):
         connection=None,
         ordinary=None,
         windows=None,
+        received=None,
     ):
         provider = "agy" if alias.startswith("agy") else "codex"
         window = {
@@ -58,8 +60,8 @@ class QuotaFixture(PeerFixture):
             model,
             metadata,
             now,
-            now,
-            now=now,
+            now if received is None else received,
+            now=now if received is None else received,
         )
 
     def notices(self):
@@ -534,3 +536,435 @@ class WindowHoldReleaseTests(QuotaFixture):
         self.fresh("agy2", 90, windows=[five_hour, {**weekly, "remaining": 40}])
         self.reconcile()
         self.assertFalse(self.held("agy1"))
+
+
+class AgingPostureTests(QuotaFixture):
+    """A reading keeps its posture while it ages, until its window resets (decision 7581d1dd)."""
+
+    def policy(self, alias):
+        with closing(self.store.connect()) as db:
+            row = db.execute(
+                "SELECT posture FROM native_quota_policy WHERE member_id=?",
+                (self.members[alias],),
+            ).fetchone()
+        return row and row["posture"]
+
+    def conserve_notices(self):
+        return [n for n in self.notices() if "→ conserve" in n["body"]]
+
+    def test_an_aging_reading_keeps_its_posture_and_notifies_once(self):
+        self.ingest("agy1", 5, now=1000, reset=10000)
+        self.quota.reconcile(now=1001)
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.assertEqual(len(self.conserve_notices()), 1)
+        self.quota.reconcile(now=1301)  # the reading is now stale
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.ingest("agy1", 5, now=1303, reset=10000)  # the same reading again
+        self.quota.reconcile(now=1304)
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.assertEqual(len(self.conserve_notices()), 1)
+        self.assertEqual(Availability(self.store).get(self.members["agy1"])["posture"], "conserve")
+
+    def test_the_posture_ends_when_its_window_resets(self):
+        self.ingest("agy1", 5, now=1000, reset=2000)
+        self.quota.reconcile(now=1001)
+        self.quota.reconcile(now=1500)
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.quota.reconcile(now=2000)
+        self.assertEqual(self.policy("agy1"), "unknown")
+        self.ingest("agy1", 5, now=2002, reset=20000)  # a new window: worth one notice
+        self.quota.reconcile(now=2003)
+        self.assertEqual(len(self.conserve_notices()), 2)
+
+    def test_without_a_reset_horizon_a_reading_is_only_last_known(self):
+        self.ingest("agy1", 5, now=1000, reset=None)
+        self.quota.reconcile(now=1001)
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.quota.reconcile(now=1300)
+        self.assertEqual(self.policy("agy1"), "unknown")
+
+    def test_partial_windows_need_every_reported_reset_and_ignore_disabled_ones(self):
+        five_hour = {"bucket": "gemini-five-hour", "remaining": 5, "resets_at": 10000, "disabled": False}
+        weekly = {"bucket": "gemini-weekly", "remaining": 40, "resets_at": None, "disabled": False}
+        self.ingest("agy1", 5, now=1000, windows=[five_hour, weekly])
+        self.quota.reconcile(now=1001)
+        self.quota.reconcile(now=1300)
+        self.assertEqual(self.policy("agy1"), "unknown")  # one window has no horizon
+        self.ingest("agy2", 5, now=1000, account="b", windows=[five_hour, {**weekly, "disabled": True}])
+        self.quota.reconcile(now=1001)
+        self.quota.reconcile(now=1300)
+        self.assertEqual(self.policy("agy2"), "conserve")  # a disabled window does not apply
+
+    def test_a_changed_conversation_drops_the_posture(self):
+        self.ingest("agy1", 5, now=1000, reset=10000)
+        self.quota.reconcile(now=1001)
+        self.ingest("agy1", 5, now=1100, reset=10000, session="another-conversation")
+        self.quota.reconcile(now=1400)
+        self.assertEqual(self.policy("agy1"), "unknown")
+
+    def test_a_newer_reading_on_another_account_or_model_ends_the_posture(self):
+        for start, change in ((1000, {"account": "b"}), (20000, {"model": "Gemini 5 Pro"})):
+            with self.subTest(**change):
+                self.ingest("agy1", 5, now=start, reset=start + 9000)
+                self.quota.reconcile(now=start + 1)
+                self.assertEqual(self.policy("agy1"), "conserve")
+                # Read once while nobody reconciled; by +700 it is stale as well.
+                self.ingest("agy1", 90, now=start + 300, reset=start + 9000, **change)
+                self.quota.reconcile(now=start + 700)
+                self.assertEqual(self.policy("agy1"), "unknown")
+
+    def test_a_rewritten_evidence_row_with_the_same_time_ends_the_posture(self):
+        for start, change in ((1000, {"account": "b"}), (20000, {"model": "Gemini 5 Pro"})):
+            with self.subTest(**change):
+                self.ingest("agy1", 5, now=start, reset=start + 9000)
+                self.quota.reconcile(now=start + 1)
+                self.assertEqual(self.policy("agy1"), "conserve")
+                accepted = self.ingest(
+                    "agy1", 90, now=start, reset=start + 9000, received=start + 305, **change
+                )
+                self.assertTrue(accepted)
+                self.quota.reconcile(now=start + 400)
+                self.assertEqual(self.policy("agy1"), "unknown")
+
+    def test_a_redelivered_identical_reading_keeps_one_posture(self):
+        self.ingest("agy1", 5, now=1000, reset=10000)
+        self.quota.reconcile(now=1001)
+        self.ingest("agy1", 5, now=1000, reset=10000, received=1100)  # same reading again
+        self.quota.reconcile(now=1101)  # while fresh: the policy binds to the new delivery
+        self.quota.reconcile(now=1400)
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.assertEqual(len(self.conserve_notices()), 1)
+
+    def test_agy_repaints_of_an_unchanged_reading_keep_one_posture(self):
+        self.ingest("agy1", 5, now=1000, reset=10000)
+        self.quota.reconcile(now=1001)
+        for received in (1240, 1400):  # the status line repaints: same reading, new delivery
+            self.assertTrue(self.ingest("agy1", 5, now=1000, reset=10000, received=received))
+            self.quota.reconcile(now=received + 1)
+            self.assertEqual(self.policy("agy1"), "conserve")
+        self.ingest("agy1", 4, now=1450, reset=10000)  # same window, a little lower
+        self.quota.reconcile(now=1451)
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.assertEqual(len(self.conserve_notices()), 1)
+
+    def collector_batch(self, reverse):
+        """The real Codex collector: one account reading written to every bound session."""
+        from unittest.mock import patch
+
+        from native_team.quota_collector import QuotaCollector, set_enabled
+
+        test = self
+        socket = self.root / "codex-control.sock"
+        socket.touch()
+        set_enabled(self.store.state, True)
+        state = {"remaining": 5}
+
+        class Batch:
+            def __init__(self, *args):
+                pass
+
+            def read(self, members, key):
+                bindings = [
+                    {"member_id": test.members[a], "session_key": f"s-{a}", "model": "gpt-6"}
+                    for a in ("code2", "code3")
+                ]
+                window = {"bucket": "codex/primary", "group": "codex", "model": "",
+                          "remaining": state["remaining"], "resets_at": 10000, "disabled": False}
+                metadata = {"provider": "codex", "source": "Codex native account/rateLimits/read",
+                            "account_key": "a" * 64, "windows": [window], "ordinary_allowed": True}
+                return metadata, bindings[::-1] if reverse else bindings
+
+        def collect(at):
+            with patch("native_team.quota_collector.time.time", return_value=at):
+                QuotaCollector(self.store, socket_path=socket, client_factory=Batch).collect_codex()
+
+        collect(1000)
+        self.quota.reconcile(now=1001)
+        postures = [self.policy("code2"), self.policy("code3")]
+        notices = len(self.conserve_notices())
+        self.quota.reconcile(now=1301)  # no new sample; both readings are stale
+        aged = [self.policy("code2"), self.policy("code3")]
+        state["remaining"] = 4
+        collect(1400)
+        self.quota.reconcile(now=1401)
+        return postures, aged, notices, len(self.conserve_notices())
+
+    def test_a_collector_batch_keeps_every_sessions_posture(self):
+        postures, aged, before, after = self.collector_batch(reverse=False)
+        self.assertEqual((postures, aged), (["conserve"] * 2, ["conserve"] * 2))
+        self.assertEqual(after, before)
+
+    def test_a_collector_batch_keeps_every_sessions_posture_in_either_order(self):
+        postures, aged, before, after = self.collector_batch(reverse=True)
+        self.assertEqual((postures, aged), (["conserve"] * 2, ["conserve"] * 2))
+        self.assertEqual(after, before)
+
+    def test_an_idle_member_keeps_its_posture_past_other_readings_but_not_a_fresh_zero(self):
+        self.ingest("agy1", 5, now=1000, reset=10000)
+        self.quota.reconcile(now=1001)
+        self.ingest("agy2", 60, now=1250, reset=10000, model="Gemini 5 Pro")
+        self.quota.reconcile(now=1350)  # another model's healthy reading is not agy1's
+        self.assertEqual(self.policy("agy1"), "conserve")
+        self.assertEqual(len(self.conserve_notices()), 1)
+        self.ingest("agy2", 0, now=1700, reset=10000)  # a fresh zero still blocks the account
+        self.quota.reconcile(now=1701)
+        self.assertEqual(self.policy("agy1"), "cooldown")
+
+    def test_the_newest_reading_of_a_shared_window_decides_like_the_view(self):
+        window = {"bucket": "codex/primary", "group": "codex", "model": "", "resets_at": 9000, "disabled": False}
+        self.ingest("code2", 50, now=100, reset=9000, ordinary=True)  # idle by 520
+        self.ingest("code3", 3, now=490, ordinary=True, windows=[{**window, "remaining": 3}])
+        self.ingest("code4", 85, now=510, ordinary=True, windows=[{**window, "remaining": 85}])
+        self.quota.reconcile(now=520)
+        shown = self.view("code2", 520)["windows"][0]
+        self.assertEqual((shown["remaining"], shown.get("shared_from")), (85, "code4"))
+        self.assertNotEqual(self.policy("code2"), "conserve")
+
+
+class ExpiredPauseTests(QuotaFixture):
+    """A manual pause whose own end has passed clears on fresh native evidence only."""
+
+    def setUp(self):
+        super().setUp()
+        self.service = Availability(self.store)
+        self.base = time.time()
+        self.reset = self.base + 1200
+        self.next_week = self.base + 7 * 86400
+
+    hold = WindowHoldReleaseTests.hold
+    leave_teams = WindowHoldReleaseTests.leave_teams
+
+    def pause(self, alias, end):
+        self.ingest(alias, 20, now=self.base - 30, reset=self.next_week, ordinary=True)
+        self.quota.reconcile(now=self.base - 29)
+        return self.hold(alias, reset=end, window_reset=self.next_week + 3600)  # not window-bound
+
+    def record(self, alias, now=None):
+        from native_team.availability import read_availability
+
+        with self.store.readonly() as db:
+            return read_availability(db, self.members[alias], now=now)
+
+    def block(self, text, alias):
+        """One member's lines in `native-team quota` output."""
+        lines = text.split(f"  {alias} ·", 1)[1].splitlines()
+        rest = [line for line in lines[1:]]
+        end = next((i for i, line in enumerate(rest) if re.match(r"^  \S", line)), len(rest))
+        return "\n".join([lines[0], *rest[:end]])
+
+    def test_an_expired_pause_ends_only_on_a_fresh_reading_taken_after_its_end(self):
+        end = time.time() + 30
+        self.pause("code2", end)
+        self.ingest("code3", 98, now=end - 5, reset=self.next_week, ordinary=True)
+        self.quota.reconcile(now=end + 5)
+        record = self.record("code2", now=end + 5)
+        self.assertEqual((record["status"], record["held"], record["resume_due"]), ("cooldown", False, True))
+        self.quota.reconcile(now=end + 400)  # an expired timer alone changes nothing
+        self.assertEqual(self.record("code2")["status"], "cooldown")
+        self.ingest("code3", 98, now=end + 410, reset=self.next_week, ordinary=True)
+        before = len(self.notices())
+        self.quota.reconcile(now=end + 411)
+        record = self.record("code2")
+        self.assertEqual((record["status"], record["recorded_by"]), ("ready", "native quota monitor"))
+        self.assertIn("到期", record["reason"])
+        self.assertIn("剩余 98%", record["reason"])
+        self.assertEqual(len(self.notices()), before + 1)
+        self.quota.reconcile(now=end + 412)
+        self.assertEqual(len(self.notices()), before + 1)
+
+    def test_a_stale_reading_or_codex_without_permission_keeps_the_record(self):
+        end = time.time() + 30
+        self.pause("code2", end)
+        self.ingest("code3", 98, now=end + 10, reset=self.next_week, ordinary=True)
+        self.quota.reconcile(now=end + 320)  # taken after the end, but no longer fresh
+        self.assertEqual(self.record("code2")["status"], "cooldown")
+        self.ingest("code3", 98, now=end + 330, reset=self.next_week, ordinary=None)
+        self.quota.reconcile(now=end + 331)
+        self.assertEqual(self.record("code2")["status"], "cooldown")
+
+    def test_the_newest_refusal_wins_even_without_windows(self):
+        end = time.time() + 30
+        self.pause("code2", end)
+        self.leave_teams("code4")  # enrolled, outside the active team, same verified account
+        self.ingest("code3", 83, now=end + 4, reset=self.next_week, ordinary=True)
+        self.ingest("code4", 0, now=end + 8, ordinary=False, windows=[])
+        self.quota.reconcile(now=end + 10)
+        self.assertEqual(self.record("code2")["status"], "cooldown")
+        self.ingest("code4", 0, now=end + 20, ordinary=True, windows=[])  # a later permission
+        self.quota.reconcile(now=end + 21)
+        record = self.record("code2")
+        self.assertEqual((record["status"], record["recorded_by"]), ("ready", "native quota monitor"))
+
+    def release_notices(self):
+        return [n for n in self.notices() if "到期" in n["body"]]
+
+    def test_a_newer_reading_of_one_window_does_not_clear_a_block_in_another(self):
+        end = time.time() + 60
+        self.pause("agy1", end)
+        self.leave_teams("agy2")  # still enrolled, verified, eligible to release
+        weekly = {"bucket": "gemini-weekly", "remaining": 0, "resets_at": self.next_week, "disabled": False}
+        five_hour = {"bucket": "gemini-five-hour", "remaining": 80, "resets_at": self.base + 18000, "disabled": False}
+        self.ingest("agy2", 0, now=end + 4, windows=[weekly])
+        self.ingest("agy1", 80, now=end + 8, windows=[five_hour])
+        self.quota.reconcile(now=end + 10)
+        self.assertEqual(self.record("agy1")["status"], "cooldown")
+        self.assertEqual(self.release_notices(), [])
+        self.ingest("agy2", 40, now=end + 20, windows=[{**weekly, "remaining": 40}])  # read again
+        self.quota.reconcile(now=end + 21)
+        self.quota.reconcile(now=end + 22)
+        self.assertEqual(self.record("agy1")["status"], "ready")
+        self.assertEqual(len(self.release_notices()), 1)
+
+    def equal_time_windows(self, zero_first):
+        end = time.time() + 60
+        self.pause("agy1", end)
+        self.leave_teams("agy2")
+        weekly = {"bucket": "gemini-weekly", "remaining": 40, "resets_at": self.next_week, "disabled": False}
+        five_hour = {"bucket": "gemini-five-hour", "remaining": 80, "resets_at": self.base + 18000, "disabled": False}
+        reports = [
+            lambda: self.ingest("agy1", 80, now=end + 4, windows=[five_hour, weekly]),
+            lambda: self.ingest("agy2", 0, now=end + 4, windows=[{**weekly, "remaining": 0}]),
+        ]
+        for report in reversed(reports) if zero_first else reports:
+            report()
+        self.quota.reconcile(now=end + 10)
+        return self.record("agy1")["status"]
+
+    def test_an_equally_recent_exhausted_window_wins_in_either_order(self):
+        self.assertEqual(self.equal_time_windows(zero_first=False), "cooldown")
+
+    def test_an_equally_recent_exhausted_window_wins_when_it_arrives_first(self):
+        self.assertEqual(self.equal_time_windows(zero_first=True), "cooldown")
+
+    def test_a_fresh_block_read_before_the_end_still_vetoes(self):
+        end = time.time() + 60
+        self.pause("agy1", end)
+        self.leave_teams("agy2")
+        weekly = {"bucket": "gemini-weekly", "remaining": 0, "resets_at": self.next_week, "disabled": False}
+        five_hour = {"bucket": "gemini-five-hour", "remaining": 80, "resets_at": self.base + 18000, "disabled": False}
+        self.ingest("agy2", 0, now=end - 10, windows=[weekly])  # before the end, still fresh
+        self.ingest("agy1", 80, now=end + 8, windows=[five_hour])
+        self.quota.reconcile(now=end + 10)
+        self.assertEqual(self.record("agy1")["status"], "cooldown")
+
+    def equal_time_block(self, blocked_first):
+        end = time.time() + 60
+        self.pause("code2", end)
+        self.leave_teams("code4")
+        primary = {"bucket": "codex/primary", "group": "codex", "model": "", "resets_at": self.next_week, "disabled": False}
+        reports = [
+            lambda: self.ingest("code4", 80, now=end + 5, ordinary=True, windows=[{**primary, "remaining": 80, "blocked": True}]),
+            lambda: self.ingest("code3", 50, now=end + 5, ordinary=True, windows=[{**primary, "remaining": 50, "blocked": False}]),
+        ]
+        for report in reports if blocked_first else reversed(reports):
+            report()
+        self.quota.reconcile(now=end + 10)
+        status = self.record("code2")["status"]
+        self.ingest("code4", 70, now=end + 20, ordinary=True, windows=[{**primary, "remaining": 70, "blocked": False}])
+        self.quota.reconcile(now=end + 21)
+        self.quota.reconcile(now=end + 22)
+        return status, self.record("code2")["status"], len(self.release_notices())
+
+    def test_an_equally_recent_block_beats_a_lower_unblocked_reading(self):
+        self.assertEqual(self.equal_time_block(blocked_first=True), ("cooldown", "ready", 1))
+
+    def test_an_equally_recent_block_wins_in_the_other_order_too(self):
+        self.assertEqual(self.equal_time_block(blocked_first=False), ("cooldown", "ready", 1))
+
+    def test_a_release_keeps_each_windows_own_reading_time(self):
+        end = time.time() + 300
+        self.pause("agy1", end)
+        self.leave_teams("agy2")
+        weekly = {"bucket": "gemini-weekly", "remaining": 40, "resets_at": self.next_week, "disabled": False}
+        five_hour = {"bucket": "gemini-five-hour", "remaining": 80, "resets_at": self.base + 18000, "disabled": False}
+        self.ingest("agy2", 40, now=end - 250, windows=[weekly])
+        self.ingest("agy1", 80, now=end + 8, windows=[five_hour])
+        self.quota.reconcile(now=end + 10)
+        record = self.record("agy1", now=end + 70)
+        self.assertEqual(record["status"], "ready")
+        seen = {o["bucket"]: o for o in record["observations"]}
+        self.assertEqual(seen["gemini-weekly"]["observed_at"], end - 250)
+        self.assertTrue(seen["gemini-weekly"]["stale"])  # 320 s old by now
+        self.assertEqual(seen["gemini-five-hour"]["observed_at"], end + 8)
+        self.assertFalse(seen["gemini-five-hour"]["stale"])
+
+    def test_codex_primary_cannot_replenish_an_exhausted_secondary(self):
+        end = time.time() + 60
+        self.pause("code2", end)
+        primary = {"bucket": "codex/primary", "group": "codex", "model": "", "resets_at": self.next_week, "disabled": False}
+        secondary = {**primary, "bucket": "codex/secondary"}
+        self.ingest("code2", 0, now=end + 4, ordinary=True, windows=[{**secondary, "remaining": 0}])
+        self.ingest("code3", 80, now=end + 8, ordinary=True, windows=[{**primary, "remaining": 80}])
+        self.quota.reconcile(now=end + 10)
+        self.assertEqual(self.record("code2")["status"], "cooldown")
+
+    def equal_time_reports(self, refusal_first, refusing_account="a"):
+        end = time.time() + 60
+        self.pause("code2", end)
+        self.leave_teams("code4")
+        reports = [
+            lambda: self.ingest("code3", 83, now=end + 4, reset=self.next_week, ordinary=True),
+            lambda: self.ingest("code4", 0, now=end + 4, ordinary=False, windows=[], account=refusing_account),
+        ]
+        for report in reversed(reports) if refusal_first else reports:
+            report()
+        self.quota.reconcile(now=end + 10)
+        return self.record("code2")["status"]
+
+    def test_an_equally_recent_refusal_vetoes_in_either_order(self):
+        self.assertEqual(self.equal_time_reports(refusal_first=False), "cooldown")
+
+    def test_an_equally_recent_refusal_vetoes_when_it_arrives_first(self):
+        self.assertEqual(self.equal_time_reports(refusal_first=True), "cooldown")
+
+    def test_a_refusal_on_another_account_does_not_veto(self):
+        self.assertEqual(self.equal_time_reports(refusal_first=True, refusing_account="b"), "ready")
+
+    def test_agy_needs_every_reported_window_open(self):
+        end = time.time() + 30
+        self.pause("agy1", end)
+        five_hour = {"bucket": "gemini-five-hour", "remaining": 90, "resets_at": self.base + 18000, "disabled": False}
+        weekly = {"bucket": "gemini-weekly", "remaining": 0, "resets_at": self.next_week, "disabled": False}
+        self.leave_teams("agy2")
+        self.ingest("agy2", 90, now=end + 10, windows=[five_hour, weekly])
+        self.quota.reconcile(now=end + 11)
+        self.assertEqual(self.record("agy1")["status"], "cooldown")
+        self.ingest("agy2", 90, now=end + 20, windows=[five_hour, {**weekly, "remaining": 40}])
+        self.quota.reconcile(now=end + 21)
+        self.assertEqual(self.record("agy1")["status"], "ready")
+
+    def test_indefinite_pauses_and_automatic_cooldowns_are_untouched(self):
+        self.pause("code2", None)
+        self.ingest("code3", 98, now=time.time() + 5, reset=self.next_week, ordinary=True)
+        self.quota.reconcile(now=time.time() + 6)
+        self.assertTrue(self.record("code2")["held"])
+        end = time.time() + 30
+        self.pause("code4", end)
+        self.ingest("code4", 0, now=end + 10, reset=self.next_week, ordinary=False)
+        self.quota.reconcile(now=end + 11)  # the automatic policy now holds code4
+        self.ingest("code3", 98, now=end + 20, reset=self.next_week, ordinary=True)
+        self.quota.reconcile(now=end + 21)
+        self.assertEqual(self.record("code4")["recorded_by"], "local operator")
+
+    def test_the_cli_says_the_pause_expired_and_shows_reading_ages(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        from native_team.cli import main as cli_main
+
+        self.pause("code2", time.time() + 0.2)
+        time.sleep(0.3)
+        self.ingest("agy1", 70, now=time.time() - 900, reset=self.next_week)
+        self.ingest("agy2", 60, now=time.time() - 120, reset=self.next_week)
+        out = io.StringIO()
+        with patch("sys.argv", ["native-team", "--state", str(self.store.state), "quota"]), redirect_stdout(out):
+            cli_main()
+        text = out.getvalue()
+        code2 = self.block(text, "code2")
+        self.assertIn("暂停已于", code2)
+        self.assertNotIn("冷却中", code2)
+        self.assertNotIn("保留人工或原生会话设置的冷却", code2)
+        self.assertIn("读数", code2.splitlines()[0])
+        agy1 = self.block(text, "agy1")
+        self.assertRegex(agy1, r"gemini-five-hour: 60%（读数 [12] 分钟前，来自 agy2）")

@@ -295,6 +295,8 @@
     "用于当前模型": "Applies to current model",
     "其他额度窗口": "Other quota window",
     "观测于 {0}": "Observed at {0}",
+    "观测于 {0}（{1}前）": "Observed at {0} ({1} ago)",
+    "读数来自同账户的 {0}": "Reading from {0} on the same account",
     "、": ", ",
     "（会话空闲，读数来自同账户的 {0}）": " (session idle, reading from {0} on the same account)",
     "{0}来源成员：{1}{2}": "{0}Source members: {1}{2}",

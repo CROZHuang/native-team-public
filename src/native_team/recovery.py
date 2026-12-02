@@ -188,7 +188,7 @@ def recovery_signal(db, actor, availability, instance):
     ):
         return None
     if availability["status"] == "cooldown" and availability["recorded_by"] != RECORDER:
-        return None
+        return None  # an explicit pause, also once expired, until its release is recorded
     if not db.execute(
         """SELECT 1 FROM peer_members p JOIN peer_teams t ON t.id=p.team_id
         WHERE p.member_id=? AND p.state='active' AND t.state='active' LIMIT 1""",
@@ -334,7 +334,9 @@ class Recovery:
         elif availability["status"] == "cooldown" and not automatic:
             value.update(
                 state="explicit_hold",
-                detail="保留人工或原生会话设置的冷却；不自动覆盖。",
+                detail="人工暂停已到期；等待到期后的原生额度读数解除暂停，在此之前不发起恢复尝试。"
+                if availability["resume_due"]
+                else "保留人工或原生会话设置的冷却；不自动覆盖。",
             )
         elif automatic and not valid_incident:
             value.update(

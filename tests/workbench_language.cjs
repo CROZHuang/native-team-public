@@ -39,7 +39,7 @@ test("switch workbench language and preserve original records and route", async 
         quotaReads++;
         return route.fulfill({ json: { read_at: team.read_at, providers: {
           codex: { status: "ok", windows: [{ bucket: "codex/primary", remaining: 100 - quotaReads, observed_at: team.read_at }] },
-          agy: { status: "ok", model: "gemini", windows: [{ bucket: "gemini-weekly", remaining: 0, stale: true, applies: true }] }
+          agy: { status: "ok", model: "gemini", windows: [{ bucket: "gemini-weekly", remaining: 0, stale: true, applies: true, shared_from: "agy-pathology" }] }
         } } });
       }
       const file = pathname === "/" ? "index.html" : pathname.slice(1);
@@ -72,6 +72,9 @@ test("switch workbench language and preserve original records and route", async 
     const priorReads = quotaReads;
     await page.getByRole("button", { name: "Refresh quotas" }).click();
     await page.locator("#local-quota").getByText(new RegExp("codex/primary.*" + (99 - priorReads) + "%")).waitFor();
+    // Every reading shows how old it is, and a borrowed one names its source.
+    await page.locator("#local-quota small").getByText(/^Observed at .+ \(\d+ d ago\)$/).first().waitFor();
+    await page.locator("#local-quota small").getByText("Reading from agy-pathology on the same account").first().waitFor();
     await page.getByRole("tab", { name: "Activity" }).click();
     await page.getByRole("button", { name: "待评审 {0}", exact: true }).click();
     await page.getByRole("dialog").getByRole("heading", { name: "待评审 {0}" }).waitFor();
