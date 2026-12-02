@@ -78,13 +78,11 @@ previous version until their MCP connection restarts, for example `/mcp` in Clau
 Conversations started afterwards use the new version. A development install made with
 `pip install -e` is not changed; update its source tree instead.
 
-On Windows, a running `native-team.exe` cannot be replaced, so run the update through
-Python: `.\.venv\Scripts\python -m native_team update`. For the same reason, start
-long-running processes (MCP connections, the workbench, the monitor) with
-`python -m native_team …` instead of `native-team.exe`, as shown under
-[Connect conversations](#connect-conversations). If a process started from
-`native-team.exe` is still running, the update stops before changing anything and asks
-you to close it.
+On Windows, run the update through Python: `.\.venv\Scripts\python -m native_team update`.
+An update started from `native-team.exe` cannot replace its own launcher, so it stops and
+prints this command. Conversations, the workbench and the monitor can keep running from
+`native-team.exe` during the update. `python -m native_team` accepts every other command
+as well.
 
 ## Connect conversations
 
@@ -95,10 +93,6 @@ Configure each participating client's native MCP settings to launch the installe
 | Codex | `mcp --client codex` |
 | Antigravity CLI (agy) | `mcp --client agy` |
 | Claude Code | `mcp --client claude` |
-
-On Windows, use the environment's `python.exe` as the command and put `-m native_team`
-before these arguments, for example `-m native_team mcp --client codex`. Then
-`native-team update` can replace `native-team.exe` while conversations stay connected.
 
 In each chosen conversation, call `team_join` with an alias and the same absolute project directory. Codex uses its own thread UUID. Claude binds its own session UUID to an approved lane such as `claude-art`; the dedicated project-pinned lane requires separate local setup. Credentials and approvals stay with the native client.
 

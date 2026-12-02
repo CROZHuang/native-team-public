@@ -242,10 +242,12 @@ def refuse_own_launcher(argv=None, windows=None, python=None):
 
 
 def ensure_launcher_free(program, windows=None, rename=os.replace):
-    """Fail before any change if another process holds the Windows launcher open.
+    """Fail before any change if something holds the Windows launcher locked.
 
-    pip moves the old launcher aside and writes a new one; both fail while a process
-    started from native-team.exe is running. A rename there and back is the same test.
+    pip moves the old launcher aside and writes a new one. Processes started from
+    native-team.exe allow that (CI shows the move succeeds beside a running workbench);
+    the update's own launcher and programs that open the file exclusively do not.
+    A rename there and back is the same test, done before the backup.
     """
     windows = os.name == "nt" if windows is None else windows
     program = Path(program)
@@ -254,12 +256,11 @@ def ensure_launcher_free(program, windows=None, rename=os.replace):
     probe = program.with_name(f"{program.name}.{uuid.uuid4().hex[:8]}.probe")
     try:
         rename(program, probe)
-    except OSError:
+    except OSError as error:
         raise UpdateError(
-            f"{program.name} is in use by another process, such as an MCP connection, the "
-            "workbench or the monitor started from it. Nothing was changed. Close those "
-            "processes, or start them with `python -m native_team ...` so updates can replace "
-            "the launcher, then run the update again."
+            f"{program.name} cannot be replaced right now ({error.strerror or error}); another "
+            "program has it locked. Nothing was changed. Close that program and run the "
+            "update again."
         ) from None
     try:
         rename(probe, program)

@@ -97,26 +97,23 @@ def update_beside(sibling_command, update_command, wheel, directory, env):
 def check_update(command, module, state, wheel, directory, env):
     """Update in place from the same wheel while another native-team process runs.
 
-    POSIX replaces the launcher under running processes. Windows cannot: a process
-    started from native-team.exe keeps that file open. There the update must refuse
-    cleanly from the launcher and beside a launcher-started process, and succeed when
-    the long-running process was started with `python -m native_team`.
+    The sibling is started from the installed launcher, like an MCP connection. POSIX
+    updates through the launcher too. On Windows the update's own launcher cannot be
+    replaced, so `native-team.exe update` must refuse and name the `python -m` form,
+    and that form must succeed beside the launcher-started sibling.
     The ledger must keep every row and gain exactly one verified backup.
     """
     before = ledger_counts(state / "team.sqlite3")
     backups = state / "backups"
+    update_command = command
     if os.name == "nt":
         refused = run_update(command, wheel, directory, env)
         if refused.returncode == 0 or "-m native_team" not in refused.stderr:
             raise RuntimeError(f"Update from native-team.exe was not refused: {refused.stderr[-600:]}")
-        held = update_beside(command, module, wheel, directory, env)
-        if held.returncode == 0 or "in use by another process" not in held.stderr:
-            raise RuntimeError(f"Update beside a running native-team.exe did not stop: {held.stderr[-600:]}")
         if list(backups.glob("before-update-*.sqlite3")):
             raise RuntimeError("A refused update still wrote a ledger backup")
-        sibling_command, update_command = module, module
-    else:
-        sibling_command, update_command = command, command
+        update_command = module
+    sibling_command = command
     result = update_beside(sibling_command, update_command, wheel, directory, env)
     if result.returncode != 0:
         tail = (result.stderr.strip() or result.stdout.strip())[-1200:]

@@ -310,14 +310,14 @@ class ApplyTest(unittest.TestCase):
         run, _ = self.apply(self.chosen(status="behind"), pinned=True)
         self.assertTrue(any(c[-1] == "migrate" for c in run.commands))
 
-    def test_windows_launcher_in_use_stops_before_backup_and_pip(self):
+    def test_locked_windows_launcher_stops_before_backup_and_pip(self):
         self.seeded()
         run = Recorder()
 
         def locked(source, target):
             raise PermissionError(32, "The process cannot access the file")
 
-        with self.assertRaisesRegex(updater.UpdateError, "in use by another process"):
+        with self.assertRaisesRegex(updater.UpdateError, "cannot be replaced right now.*Nothing was changed"):
             self.apply(self.chosen(), run=run, windows=True, rename=locked)
         self.assertEqual(self.backups(), [])
         self.assertEqual(run.commands, [])
