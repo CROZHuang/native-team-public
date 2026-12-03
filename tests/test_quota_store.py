@@ -321,6 +321,47 @@ class AutomaticQuotaTests(QuotaFixture):
                 windows=[{"bucket": "gemini-5h", "remaining": 0, "disabled": "false"}],
             )
 
+    def model_switch(self, third_party):
+        """agy2 is exhausted on a third-party model, then on Gemini; then Gemini refills."""
+        def windows(gemini, third):
+            return [
+                {"bucket": "gemini-5h", "remaining": gemini},
+                {"bucket": "3p-weekly", "remaining": third},
+            ]
+
+        self.ingest("agy2", None, model="gpt-test", windows=windows(50, 0))
+        self.quota.reconcile(now=100)
+        self.ingest("agy2", None, now=200, windows=windows(0, 0))
+        self.quota.reconcile(now=200)
+        self.assertTrue(Availability(self.store).get(self.members["agy2"])["held"])
+        self.ingest("agy2", None, now=300, windows=windows(90, third_party))
+        self.quota.reconcile(now=300)
+        return Availability(self.store).get(self.members["agy2"])
+
+    def test_a_cooldown_ends_on_the_current_models_windows_after_a_model_switch(self):
+        # Live 12-02: a Gemini member stayed in cooldown for days on a stale 3p bucket.
+        for third_party in (0, 100):
+            with self.subTest(third_party=third_party):
+                self.setUp()
+                record = self.model_switch(third_party)
+                self.assertFalse(record["held"])
+                self.assertEqual(record["posture"], "normal")
+
+    def test_switching_back_to_an_exhausted_third_party_model_blocks_again(self):
+        self.model_switch(0)
+        self.ingest(
+            "agy2",
+            None,
+            now=400,
+            model="gpt-test",
+            windows=[
+                {"bucket": "gemini-5h", "remaining": 90},
+                {"bucket": "3p-weekly", "remaining": 0},
+            ],
+        )
+        self.quota.reconcile(now=400)
+        self.assertTrue(Availability(self.store).get(self.members["agy2"])["held"])
+
     def test_shared_low_quota_is_deduplicated_and_recovery_needs_restricting_source(
         self,
     ):

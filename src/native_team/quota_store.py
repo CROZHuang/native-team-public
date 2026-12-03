@@ -47,6 +47,12 @@ def applicable(window, provider, model):
     return bool(family and re.match(rf"^{family}(?:[-_/ .]|$)", window["bucket"], re.I))
 
 
+def current_blocking(buckets, provider, model):
+    """Exhausted buckets that still bind the member: a bucket recorded under another
+    model family (a 3p window after a switch to Gemini, or the reverse) cannot hold it."""
+    return [b for b in buckets if applicable({"bucket": b}, provider, model)]
+
+
 def source_view(row, *, now):
     item = dict(row)
     payload = json.loads(item["snapshot"])
@@ -870,7 +876,11 @@ class QuotaStore:
                         )
                         if row["provider"] == "agy":
                             positive = positive and set(
-                                json.loads(prior["blocking_windows"])
+                                current_blocking(
+                                    json.loads(prior["blocking_windows"]),
+                                    row["provider"],
+                                    row["model"],
+                                )
                             ) <= {w["bucket"] for w in dknown}
                         if positive:
                             evidence_row, evidence_meta, evidence_view = (
@@ -944,10 +954,16 @@ class QuotaStore:
                     else []
                 )
                 if blocked and prior and prior["posture"] == "cooldown":
-                    # A partial refresh cannot silently forget another exhausted bucket.
+                    # A partial refresh cannot silently forget another exhausted bucket,
+                    # but one this reading reports as available again no longer holds.
+                    refreshed = {
+                        w["bucket"]
+                        for w in known
+                        if w.get("remaining") is not None and w["remaining"] > 0
+                    }
                     blocking_windows = sorted(
                         set(blocking_windows)
-                        | set(json.loads(prior["blocking_windows"]))
+                        | (set(json.loads(prior["blocking_windows"])) - refreshed)
                     )
                 source_key = (
                     evidence_row["source_id"]
