@@ -19,7 +19,7 @@ from .availability import read_availability
 from .peers import PeerStore
 from .quota_capture import process_info
 from .quota_native import enrolled_agy_runtimes
-from .quota_store import FRESH_SECONDS, RECORDER, applicable
+from .quota_store import FRESH_SECONDS, RECORDER, applicable, current_blocking
 from .schema import has_recovery
 from .startup import console_entry
 
@@ -223,7 +223,7 @@ def _incident(db, member, policy):
         for w in json.loads(driver["snapshot"])["windows"]
         if applicable(w, "agy", own["model"])
     }
-    blocking = json.loads(policy["blocking_windows"])
+    blocking = current_blocking(json.loads(policy["blocking_windows"]), "agy", own["model"])
     resets = [windows.get(bucket, {}).get("resets_at") for bucket in blocking]
     reset = max(resets) if resets and all(r is not None for r in resets) else None
     key = hashlib.sha256(
