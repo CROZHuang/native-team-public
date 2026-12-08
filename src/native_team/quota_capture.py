@@ -149,6 +149,68 @@ def agy_metadata(payload, key):
     }
 
 
+def _capture_standalone_agy(payload, state, stamp):
+    """Record standalone AGY account windows without creating an enrolled agy-*.json source."""
+    from .file_locks import acquire_exclusive_nowait
+
+    key_path = state / "identity.key"
+    if not key_path.is_file():
+        return
+    key = key_path.read_bytes()
+    if len(key) != 32:
+        return
+    metadata = agy_metadata(payload, key)
+    account_key = metadata.get("account_key")
+    if not account_key:
+        return
+    path = state / "standalone-agy.json"
+    lock_path = path.with_suffix(".lock")
+    if lock_path.is_symlink():
+        return
+    fd = os.open(
+        lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
+    )
+    with os.fdopen(fd, "r+b") as lock:
+        try:
+            acquire_exclusive_nowait(lock)
+        except BlockingIOError:
+            return
+        try:
+            existing = read_json(path)
+            accounts = (
+                existing.get("accounts")
+                if isinstance(existing, dict) and isinstance(existing.get("accounts"), dict)
+                else {}
+            )
+        except (FileNotFoundError, ValueError, OSError):
+            accounts = {}
+        prior = accounts.get(account_key) if isinstance(accounts.get(account_key), dict) else {}
+        if stamp < prior.get("received_at", 0):
+            return
+        prior_meta = prior.get("metadata") if isinstance(prior.get("metadata"), dict) else {}
+        same_windows = prior_meta.get("windows") == metadata.get("windows")
+        if (
+            same_windows
+            and prior_meta.get("model") == metadata.get("model")
+            and stamp - prior.get("received_at", 0) < 15
+        ):
+            return
+        observed = prior["observed_at"] if same_windows and finite(prior.get("observed_at")) else stamp
+        accounts[account_key] = {
+            "observed_at": observed,
+            "received_at": stamp,
+            "metadata": metadata,
+        }
+        recent = dict(
+            sorted(
+                accounts.items(),
+                key=lambda item: item[1].get("received_at", 0),
+                reverse=True,
+            )[:8]
+        )
+        atomic_json(path, {"version": 1, "accounts": recent})
+
+
 def capture_agy(payload, state=None, *, runtime=None, now=None):
     """Called by the existing renderer. No capture until the operator enables it.
 
@@ -173,6 +235,10 @@ def capture_agy(payload, state=None, *, runtime=None, now=None):
     runtime = agy_runtime() if runtime is None else runtime
     target = manifest.get("runtimes", {}).get(runtime)
     if not target:
+        try:
+            _capture_standalone_agy(payload, state, stamp)
+        except Exception:
+            pass
         return "unassociated"
     key = (state / "identity.key").read_bytes()
     if len(key) != 32:

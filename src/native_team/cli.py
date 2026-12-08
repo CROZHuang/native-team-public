@@ -126,6 +126,14 @@ def main():
         help="Read-only native SessionStart reminder; unknown sessions are no-ops",
     )
     commands.add_parser(
+        "agy-quota-hook",
+        help="Read-only AGY PreInvocation proactive quota alert hook",
+    )
+    commands.add_parser(
+        "claude-quota-hook",
+        help="Read-only Claude UserPromptSubmit proactive quota alert hook",
+    )
+    commands.add_parser(
         "migrate", help="Back up and add flat-team tables, preserving legacy work"
     )
     wait_parser = commands.add_parser(
@@ -275,6 +283,20 @@ def main():
                     read_session_start(sys.stdin, args.state), ensure_ascii=False
                 )
             )
+        elif args.command == "agy-quota-hook":
+            from .quota_alerts import read_agy_pre_invocation
+
+            print(
+                json.dumps(
+                    read_agy_pre_invocation(sys.stdin, args.state), ensure_ascii=False
+                )
+            )
+        elif args.command == "claude-quota-hook":
+            from .quota_alerts import read_claude_prompt_hook
+
+            out = read_claude_prompt_hook(sys.stdin, args.state)
+            if out:
+                print(json.dumps(out, ensure_ascii=False))
         elif args.command == "wait":
             from .waiting import wait
 

@@ -2,6 +2,7 @@
 
 from .peer_decisions import PeerDecisions
 from .peer_tasks import PeerTasks
+from .quota_alerts import attach_mcp_quota_alert
 
 
 def register(mcp, peers, actor):
@@ -12,6 +13,9 @@ def register(mcp, peers, actor):
         with peers.store.transaction() as db:
             peers.require_schema(db)
         return identity
+
+    def with_alert(member_id, payload):
+        return attach_mcp_quota_alert(peers.store.state, member_id, payload)
 
     @mcp.tool()
     def peer_team(
@@ -36,12 +40,14 @@ def register(mcp, peers, actor):
     @mcp.tool()
     def peer_sync(team_id: str, after: int | None = None, limit: int = 20) -> dict:
         """Read your bounded inbox and current roster/board/tasks. Continue pages; receipt is not agreement."""
-        return peers.sync(current(), team_id, after=after, limit=limit)
+        who = current()
+        return with_alert(who, peers.sync(who, team_id, after=after, limit=limit))
 
     @mcp.tool()
     def peer_ack(team_id: str, epoch: int, through_seq: int) -> dict:
         """Acknowledge retrieved context. A partial page cannot complete a new synchronization epoch."""
-        return peers.acknowledge(current(), team_id, epoch, through_seq)
+        who = current()
+        return with_alert(who, peers.acknowledge(who, team_id, epoch, through_seq))
 
     @mcp.tool()
     def peer_member(
@@ -75,8 +81,12 @@ def register(mcp, peers, actor):
         handoffs: str = "",
     ) -> dict:
         """Update only your board section. Describe your own workstream and next action; never another peer's progress."""
-        return peers.board(
-            current(), team_id, revision, current_work, next_step, blockers, handoffs
+        who = current()
+        return with_alert(
+            who,
+            peers.board(
+                who, team_id, revision, current_work, next_step, blockers, handoffs
+            ),
         )
 
     @mcp.tool()
@@ -88,7 +98,10 @@ def register(mcp, peers, actor):
         recipients: list[str] | None = None,
     ) -> dict:
         """Send direct/handoff to named peers, or broadcast milestone/blocker/user_instruction. Share relevant context, not private transcripts."""
-        return peers.message(current(), team_id, kind, body, request_key, recipients)
+        who = current()
+        return with_alert(
+            who, peers.message(who, team_id, kind, body, request_key, recipients)
+        )
 
     @mcp.tool()
     def peer_receipts(team_id: str, message_id: str) -> dict:
@@ -106,8 +119,12 @@ def register(mcp, peers, actor):
         paths: list[str] | None = None,
     ) -> dict:
         """Request scoped work with an executor and a different enrolled reviewer. Empty paths means read-only."""
-        return tasks.create(
-            current(), team_id, owner, reviewer, brief, acceptance, request_key, paths
+        who = current()
+        return with_alert(
+            who,
+            tasks.create(
+                who, team_id, owner, reviewer, brief, acceptance, request_key, paths
+            ),
         )
 
     @mcp.tool()
@@ -118,7 +135,8 @@ def register(mcp, peers, actor):
     @mcp.tool()
     def peer_task_take(team_id: str) -> dict:
         """After sync and acknowledgement, atomically claim/resume your next task. Any enrolled peer may execute."""
-        return {"task": tasks.take(current(), team_id)}
+        who = current()
+        return with_alert(who, {"task": tasks.take(who, team_id)})
 
     @mcp.tool()
     def peer_task_report(
@@ -130,14 +148,18 @@ def register(mcp, peers, actor):
         changes: dict | None = None,
     ) -> dict:
         """Current executor preserves evidence for independent review. A matching late result is allowed while inactive."""
-        return tasks.report(
-            current(),
-            task_id,
-            revision,
-            result,
-            evidence,
-            blocked=blocked,
-            changes=changes,
+        who = current()
+        return with_alert(
+            who,
+            tasks.report(
+                who,
+                task_id,
+                revision,
+                result,
+                evidence,
+                blocked=blocked,
+                changes=changes,
+            ),
         )
 
     @mcp.tool()

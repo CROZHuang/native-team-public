@@ -4,6 +4,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
+import shutil
+import subprocess
+import threading
 import time
 
 from .quota_capture import (
@@ -136,79 +140,205 @@ def codex_metadata(result, key):
     }
 
 
+def find_codex_binary():
+    if os.name == "nt":
+        found = shutil.which("codex.exe") or shutil.which("codex.cmd")
+        if found:
+            return found
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidate = Path(appdata) / "npm/codex.cmd"
+            if candidate.is_file():
+                return str(candidate)
+        return None
+    found = shutil.which("codex")
+    if found:
+        return found
+    for candidate in (
+        Path.home() / ".local/bin/codex",
+        Path.home() / ".npm-global/bin/codex",
+        Path("/opt/homebrew/bin/codex"),
+        Path("/usr/local/bin/codex"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
 class NativeQuotaError(ValueError):
     """A safe diagnostic code, never an upstream response containing account data."""
 
 
 class CodexQuotaClient:
-    def __init__(self, socket_path, *, timeout=20):
+    def __init__(self, socket_path, *, timeout=20, codex_binary=None):
         self.socket_path, self.timeout = str(socket_path), timeout
+        self.codex_binary = codex_binary
+
+    def _query_rpc(self, call, notify_initialized, members, key):
+        call(
+            "initialize",
+            {"clientInfo": {"name": "native_team_quota", "version": "0.1.0"}},
+        )
+        notify_initialized()
+        result = codex_metadata(
+            call("account/rateLimits/read", {"excludeResetCreditDetails": True}),
+            key,
+        )
+        bindings = []
+        # A metadata-only read proves this known ID belongs to this native server.
+        # Preview, paths, turns and all other thread data are discarded immediately.
+        for member in members[:32]:
+            try:
+                thread = call(
+                    "thread/read",
+                    {"threadId": member["native_id"], "includeTurns": False},
+                )["thread"]
+            except NativeQuotaError:
+                continue
+            if (
+                thread.get("id") != member["native_id"]
+                or thread.get("modelProvider") != "openai"
+            ):
+                continue
+            bindings.append(
+                {
+                    "member_id": member["id"],
+                    "model": text(thread.get("model")),
+                    "session_key": pseudonym(
+                        key, "codex-session", member["native_id"]
+                    ),
+                }
+            )
+        return result, bindings
+
+    def _read_stdio(self, members, key, deadline):
+        binary = self.codex_binary or find_codex_binary()
+        if not binary:
+            raise FileNotFoundError("Codex CLI unavailable for stdio quota fallback")
+        child = subprocess.Popen(
+            [str(binary), "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=Path.home(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        replies = queue.Queue()
+
+        def receive():
+            try:
+                for _ in range(256):
+                    line = child.stdout.readline(1048577)
+                    if not line or len(line) > 1048576:
+                        break
+                    try:
+                        reply = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(reply, dict) and "id" in reply:
+                        replies.put(reply)
+            except (OSError, RecursionError):
+                pass
+            finally:
+                replies.put(None)
+
+        reader = threading.Thread(target=receive, daemon=True)
+        reader.start()
+        sequence = 0
+
+        def send(message):
+            child.stdin.write(json.dumps(message).encode() + b"\n")
+            child.stdin.flush()
+
+        def call(method, params):
+            nonlocal sequence
+            sequence += 1
+            send({"id": sequence, "method": method, "params": params})
+            for _ in range(100):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Native quota request timed out")
+                try:
+                    message = replies.get(timeout=remaining)
+                except queue.Empty:
+                    raise TimeoutError("Native quota request timed out") from None
+                if message is None:
+                    raise NativeQuotaError("Native stdio server closed early")
+                if message.get("id") == sequence:
+                    if "error" in message:
+                        err = message["error"] if isinstance(message["error"], dict) else {}
+                        raise NativeQuotaError(
+                            f"Native request failed ({err.get('code')})"
+                        )
+                    if not isinstance(message.get("result"), dict):
+                        raise NativeQuotaError("Native response missing result")
+                    return message["result"]
+            raise NativeQuotaError("Too many unrelated native notifications")
+
+        try:
+            return self._query_rpc(
+                call, lambda: send({"method": "initialized"}), members, key
+            )
+        finally:
+            try:
+                child.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            reader.join(timeout=1)
+            child.stdout.close()
 
     def read(self, members, key):
         """Query quota and metadata for enrolled IDs only. Never enumerate threads."""
         from websockets.sync.client import unix_connect
 
         deadline = time.monotonic() + self.timeout
-        with unix_connect(
-            self.socket_path,
-            open_timeout=5,
-            close_timeout=1,
-            max_size=1048576,
-            max_queue=8,
-        ) as connection:
-            sequence = 0
+        try:
+            with unix_connect(
+                self.socket_path,
+                open_timeout=5,
+                close_timeout=1,
+                max_size=1048576,
+                max_queue=8,
+            ) as connection:
+                sequence = 0
 
-            def call(method, params):
-                nonlocal sequence
-                sequence += 1
-                connection.send(
-                    json.dumps({"id": sequence, "method": method, "params": params})
-                )
-                for _ in range(100):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("Native quota request timed out")
-                    message = json.loads(connection.recv(timeout=remaining))
-                    if message.get("id") == sequence:
-                        if "error" in message:
-                            raise NativeQuotaError(
-                                f"Native request failed ({message['error'].get('code')})"
-                            )
-                        return message["result"]
-                raise NativeQuotaError("Too many unrelated native notifications")
+                def call(method, params):
+                    nonlocal sequence
+                    sequence += 1
+                    connection.send(
+                        json.dumps({"id": sequence, "method": method, "params": params})
+                    )
+                    for _ in range(100):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("Native quota request timed out")
+                        message = json.loads(connection.recv(timeout=remaining))
+                        if message.get("id") == sequence:
+                            if "error" in message:
+                                raise NativeQuotaError(
+                                    f"Native request failed ({message['error'].get('code')})"
+                                )
+                            return message["result"]
+                    raise NativeQuotaError("Too many unrelated native notifications")
 
-            call(
-                "initialize",
-                {"clientInfo": {"name": "native_team_quota", "version": "0.1.0"}},
-            )
-            connection.send(json.dumps({"method": "initialized"}))
-            result = codex_metadata(
-                call("account/rateLimits/read", {"excludeResetCreditDetails": True}),
-                key,
-            )
-            bindings = []
-            # A metadata-only read proves this known ID belongs to this native server.
-            # Preview, paths, turns and all other thread data are discarded immediately.
-            for member in members[:32]:
-                try:
-                    thread = call(
-                        "thread/read",
-                        {"threadId": member["native_id"], "includeTurns": False},
-                    )["thread"]
-                except NativeQuotaError:
-                    continue
-                if (
-                    thread.get("id") != member["native_id"]
-                    or thread.get("modelProvider") != "openai"
-                ):
-                    continue
-                bindings.append(
-                    {
-                        "member_id": member["id"],
-                        "model": text(thread.get("model")),
-                        "session_key": pseudonym(
-                            key, "codex-session", member["native_id"]
-                        ),
-                    }
+                return self._query_rpc(
+                    call,
+                    lambda: connection.send(json.dumps({"method": "initialized"})),
+                    members,
+                    key,
                 )
-            return result, bindings
+        except (
+            FileNotFoundError,
+            ConnectionRefusedError,
+            OSError,
+            NotImplementedError,
+            AttributeError,
+        ):
+            if Path(self.socket_path).name != "app-server-control.sock":
+                raise
+            return self._read_stdio(members, key, deadline)

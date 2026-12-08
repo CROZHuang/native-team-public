@@ -8,6 +8,7 @@ from .schema import has_task_changes
 from . import checkouts
 from .store import TeamError, checked, new_id
 from .availability import read_availability
+from .quota_store import weekly_reserve_block
 
 
 class PeerTasks:
@@ -118,6 +119,11 @@ class PeerTasks:
                     raise TeamError(
                         "This peer is in quota cooldown; preserve existing work and wait for verified recovery"
                     )
+                reserve_reason = weekly_reserve_block(
+                    db, recipient, team_id, state=self.store.state
+                )
+                if reserve_reason:
+                    raise TeamError(reserve_reason)
             warnings = self._scope(db, team, owner, scopes)
             if (
                 db.execute(
@@ -193,6 +199,11 @@ class PeerTasks:
                 raise TeamError(
                     "This peer is in quota cooldown; checkpoint existing work without claiming new work"
                 )
+            reserve_reason = weekly_reserve_block(
+                db, actor, team_id, state=self.store.state
+            )
+            if reserve_reason:
+                raise TeamError(reserve_reason)
             db.execute(
                 "UPDATE peer_tasks SET state='working',handoff_needed=0,revision=revision+1,updated=? WHERE id=?",
                 (time.time(), task["id"]),

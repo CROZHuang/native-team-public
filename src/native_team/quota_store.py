@@ -18,7 +18,7 @@ from .claude_quota import (
     read_private_metadata,
 )
 from .peers import PeerStore
-from .quota_capture import finite
+from .quota_capture import finite, read_json
 from .schema import has_native_quota
 from .store import CLAUDE_ALIASES, TeamError, new_id
 
@@ -613,6 +613,66 @@ def _validate_snapshot(snapshot, now):
         raise TeamError("Duplicate native quota buckets")
 
 
+def weekly_reserve_block(db, member_id, team_id=None, *, state=None, now=None):
+    """Return a block message if Weekly quota is <= reserve_percent (14%) for a non-primary team.
+
+    5h burst windows never trigger cross-team dispatch freezes.
+    """
+    if not has_native_quota(db):
+        return None
+    resolved_state = _state_dir(db) if state is None else Path(state)
+    if resolved_state is None:
+        return None
+    try:
+        config = read_json(resolved_state / "quota/config.json", 4096)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(config, dict) or config.get("enabled") is not True:
+        return None
+    reserve = config.get("reserve_percent", 0)
+    if not finite(reserve) or reserve <= 0:
+        return None
+    primary = config.get("primary_teams")
+    if isinstance(primary, list) and team_id in primary:
+        return None
+    stamp = time.time() if now is None else now
+    view = native_member_view(db, member_id, now=stamp, state=resolved_state)
+    if not view or view.get("association") != "verified":
+        return None
+    from .quota_alerts import window_horizon
+
+    for window in view.get("windows", []):
+        if not window.get("applies") or window.get("disabled"):
+            continue
+        remaining = window.get("remaining")
+        if not finite(remaining):
+            continue
+        reset = window.get("resets_at")
+        if finite(reset) and reset > 0 and stamp >= reset:
+            continue
+        if window.get("stale") and not (finite(reset) and reset > stamp):
+            continue
+        if (
+            window_horizon(
+                view["provider"], window, observed_at=view.get("observed_at")
+            )
+            != "weekly"
+        ):
+            continue
+        if remaining <= reserve:
+            reset_note = (
+                time.strftime(" (resets %Y-%m-%d %H:%M %Z)", time.localtime(reset))
+                if finite(reset) and reset > 0
+                else ""
+            )
+            return (
+                f"Weekly quota pool ({window['bucket']}) is in reserve at {remaining:g}% "
+                f"(<={reserve:g}% threshold){reset_note}; pausing new background team task "
+                f"dispatch to preserve interactive session quota"
+            )
+    return None
+
+
 class QuotaStore:
     def __init__(self, store):
         self.store = store
@@ -704,7 +764,53 @@ class QuotaStore:
             )
             return True
 
-    def reconcile(self, *, now=None, threshold=10):
+    def _related_sources(self, db, row, pool_rows):
+        if row["association"] != "verified":
+            return []
+        if row["provider"] in {"agy", "codex"}:
+            return [
+                r
+                for r in pool_rows
+                if r["provider"] == row["provider"]
+                and r["association"] == "verified"
+                and (
+                    r["member_id"] == row["member_id"]
+                    or (row["account_key"] and r["account_key"] == row["account_key"])
+                )
+            ]
+        if row["provider"] == "claude":
+            peer_ids = {
+                p["member_id"]
+                for p in _account_peers(db, row, self.store.state)
+            } | {row["member_id"]}
+            return [
+                r
+                for r in pool_rows
+                if r["provider"] == "claude"
+                and r["association"] == "verified"
+                and r["member_id"] in peer_ids
+            ]
+        return []
+
+    @staticmethod
+    def _effective_windows(row, view, stamp):
+        if row["provider"] == "claude" and 0 <= stamp - row["received_at"] < FRESH_SECONDS:
+            return [
+                w
+                for w in view["windows"]
+                if w["applies"]
+                and (
+                    not w["stale"]
+                    or (
+                        w.get("remaining") is not None
+                        and w.get("resets_at") is not None
+                        and w["resets_at"] > stamp
+                    )
+                )
+            ]
+        return [w for w in view["windows"] if w["applies"] and not w["stale"]]
+
+    def reconcile(self, *, now=None, threshold=10, include_claude=False):
         stamp = time.time() if now is None else now
         if not finite(threshold) or not 0 <= threshold <= 30:
             raise TeamError("Quota warning threshold must be 0–30 percent")
@@ -712,8 +818,12 @@ class QuotaStore:
         with self.store.transaction() as db:
             if not has_native_quota(db):
                 return []
-            # Subscription utilization alone does not signal whether Claude can accept work.
-            rows = db.execute("""SELECT s.* FROM native_quota_sources s WHERE s.provider IN ('codex','agy') AND EXISTS(
+            claude_shared = (
+                include_claude
+                and isinstance(parse_shared_claude(self.store.state), tuple)
+            )
+            providers = "('codex','agy','claude')" if claude_shared else "('codex','agy')"
+            rows = db.execute(f"""SELECT s.* FROM native_quota_sources s WHERE s.provider IN {providers} AND EXISTS(
                 SELECT 1 FROM peer_members pm JOIN peer_teams t ON t.id=pm.team_id
                 WHERE pm.member_id=s.member_id AND pm.state='active' AND t.state IN ('active','paused'))""").fetchall()
             for row in rows:
@@ -723,10 +833,15 @@ class QuotaStore:
                     (row["member_id"],),
                 ).fetchone()
                 view = source_view(row, now=stamp)
-                selected = [
-                    w for w in view["windows"] if w["applies"] and not w["stale"]
-                ]
-                fresh = row["association"] == "verified" and not view["stale"]
+                selected = self._effective_windows(row, view, stamp)
+                fresh = row["association"] == "verified" and (
+                    not view["stale"]
+                    or (
+                        row["provider"] == "claude"
+                        and 0 <= stamp - row["received_at"] < FRESH_SECONDS
+                        and bool(selected)
+                    )
+                )
                 known = [w for w in selected if w.get("remaining") is not None]
                 blocked = fresh and (
                     (
@@ -735,7 +850,7 @@ class QuotaStore:
                     )
                     or any(w.get("blocked") for w in selected)
                     or (
-                        row["provider"] == "agy"
+                        row["provider"] in {"agy", "claude"}
                         and any(w["remaining"] == 0 for w in known)
                     )
                 )
@@ -749,53 +864,52 @@ class QuotaStore:
                 evidence_row, evidence_meta, evidence_view = row, meta, view
                 # One shared account's exhaustion affects its matching model bucket,
                 # even if another native window cannot produce its own final report.
-                related = [
-                    r
-                    for r in rows
-                    if row["association"] == "verified"
-                    and (
-                        r["member_id"] == row["member_id"]
-                        or (
-                            row["account_key"]
-                            and r["account_key"] == row["account_key"]
-                        )
-                    )
-                    and r["provider"] == row["provider"]
-                    and r["association"] == "verified"
-                ]
+                related = self._related_sources(db, row, rows)
                 # The newest fresh reading of each window wins (as the workbench shows it):
                 # an older low value of a window that has since been read again is superseded.
                 newest = {}
                 for r in related:
-                    if r["observed_at"] > stamp or stamp - r["observed_at"] >= FRESH_SECONDS:
+                    r_fresh = (
+                        0 <= stamp - r["observed_at"] < FRESH_SECONDS
+                        or (
+                            r["provider"] == "claude"
+                            and 0 <= stamp - r["received_at"] < FRESH_SECONDS
+                        )
+                    )
+                    if not r_fresh:
                         continue
-                    for w in source_view(r, now=stamp)["windows"]:
-                        if applicable(w, row["provider"], row["model"]) and not w["stale"]:
+                    r_view = source_view(r, now=stamp)
+                    for w in self._effective_windows(r, r_view, stamp):
+                        if applicable(w, row["provider"], row["model"]):
+                            w_time = w.get("observed_at", r["observed_at"])
                             newest[w["bucket"]] = max(
-                                newest.get(w["bucket"], r["observed_at"]), r["observed_at"]
+                                newest.get(w["bucket"], w_time), w_time
                             )
                 for candidate in sorted(
                     related, key=lambda r: r["observed_at"], reverse=True
                 ):
-                    if (
-                        candidate["observed_at"] > stamp
-                        or stamp - candidate["observed_at"] >= FRESH_SECONDS
-                    ):
+                    c_fresh = (
+                        0 <= stamp - candidate["observed_at"] < FRESH_SECONDS
+                        or (
+                            candidate["provider"] == "claude"
+                            and 0 <= stamp - candidate["received_at"] < FRESH_SECONDS
+                        )
+                    )
+                    if not c_fresh:
                         continue
                     candidate_meta = json.loads(candidate["snapshot"])
                     candidate_view = source_view(candidate, now=stamp)
                     affected = [
                         w
-                        for w in candidate_view["windows"]
+                        for w in self._effective_windows(candidate, candidate_view, stamp)
                         if applicable(w, row["provider"], row["model"])
-                        and not w["stale"]
                     ]
                     zeros = [
                         w
                         for w in affected
                         if w.get("remaining") == 0 or w.get("blocked")
                     ]
-                    if (row["provider"] == "agy" and zeros) or (
+                    if (row["provider"] in {"agy", "claude"} and zeros) or (
                         row["provider"] == "codex"
                         and (
                             candidate_meta.get("ordinary_allowed") is False
@@ -822,7 +936,7 @@ class QuotaStore:
                     current = [
                         w
                         for w in candidate_known
-                        if newest.get(w["bucket"]) == candidate["observed_at"]
+                        if newest.get(w["bucket"]) == w.get("observed_at", candidate["observed_at"])
                     ]
                     if (
                         not blocked
@@ -863,9 +977,8 @@ class QuotaStore:
                         dview = source_view(driver, now=stamp)
                         dknown = [
                             w
-                            for w in dview["windows"]
+                            for w in self._effective_windows(driver, dview, stamp)
                             if applicable(w, row["provider"], row["model"])
-                            and not w["stale"]
                             and w.get("remaining") is not None
                         ]
                         positive = (
@@ -874,7 +987,7 @@ class QuotaStore:
                             else bool(dknown)
                             and all(w["remaining"] > 0 for w in dknown)
                         )
-                        if row["provider"] == "agy":
+                        if row["provider"] in {"agy", "claude"}:
                             positive = positive and set(
                                 current_blocking(
                                     json.loads(prior["blocking_windows"]),
@@ -913,7 +1026,9 @@ class QuotaStore:
                         positive and evidence_row["observed_at"] > prior["evidence_at"]
                     )
                 ):
-                    posture, reset = "cooldown", prior["resets_at"]
+                    posture, reset = "cooldown", self._latest_cooldown_reset(
+                        row, prior, related, stamp
+                    )
                     reason = (
                         "曾确认额度耗尽；等待原生客户端刷新，重置时间经过不等于已恢复。"
                     )
@@ -1066,9 +1181,127 @@ class QuotaStore:
                             "account_key": row["account_key"],
                         }
                     )
+            self._sync_dynamic_hold_resets(db, rows, stamp, threshold)
             transitions.extend(self._release_holds(db, rows, stamp, threshold))
             self._notify(db, transitions)
         return transitions
+
+    @staticmethod
+    def _latest_cooldown_reset(row, prior, related, stamp):
+        """Track dynamically shifting reset times across same-account sources during cooldown."""
+        blocking = current_blocking(
+            json.loads(prior["blocking_windows"]), row["provider"], row["model"]
+        )
+        if not blocking:
+            return prior["resets_at"]
+        latest_resets = {}
+        for candidate in sorted(related, key=lambda r: r["observed_at"]):
+            if candidate["observed_at"] < prior["evidence_at"] or candidate["observed_at"] > stamp:
+                continue
+            for w in json.loads(candidate["snapshot"]).get("windows", []):
+                if (
+                    w.get("bucket") in blocking
+                    and (w.get("remaining") == 0 or w.get("blocked"))
+                    and finite(w.get("resets_at"))
+                    and w["resets_at"] > 0
+                ):
+                    latest_resets[w["bucket"]] = w["resets_at"]
+        if len(latest_resets) == len(blocking):
+            return max(latest_resets.values())
+        return prior["resets_at"]
+
+    def _fresh_account_sources(self, db, row, stamp):
+        all_verified = db.execute(
+            "SELECT * FROM native_quota_sources WHERE provider=? AND association='verified'",
+            (row["provider"],),
+        ).fetchall()
+        matched = self._related_sources(db, row, all_verified)
+        return [
+            r
+            for r in matched
+            if r["observed_at"] <= stamp
+            and (
+                stamp - r["observed_at"] < FRESH_SECONDS
+                or (
+                    r["provider"] == "claude"
+                    and 0 <= stamp - r["received_at"] < FRESH_SECONDS
+                )
+            )
+        ]
+
+    def _sync_dynamic_hold_resets(self, db, rows, stamp, threshold):
+        """Keep window-bound cooldown resume_after aligned when the provider's resets_at shifts."""
+        for row in rows:
+            if row["association"] != "verified":
+                continue
+            availability = read_availability(db, row["member_id"], now=stamp)
+            if (
+                availability["status"] != "cooldown"
+                or availability["recorded_by"] == RECORDER
+                or availability["resume_after"] is None
+                or availability["resume_due"]
+            ):
+                continue
+            bucket = hold_window(db, row["member_id"], availability)
+            if bucket is None:
+                continue
+            sources = [
+                r
+                for r in self._fresh_account_sources(db, row, stamp)
+                if r["observed_at"] > availability["updated"]
+            ]
+            if not sources:
+                continue
+            newest = max(sources, key=lambda r: r["observed_at"])
+            meta = json.loads(newest["snapshot"])
+            view = source_view(newest, now=stamp)
+            match = next(
+                (
+                    w
+                    for w in self._effective_windows(newest, view, stamp)
+                    if w["bucket"] == bucket
+                ),
+                None,
+            )
+            if match is None or not finite(match.get("resets_at")) or match["resets_at"] <= 0:
+                continue
+            still_constrained = (
+                bool(match.get("blocked"))
+                or (
+                    match.get("remaining") is not None
+                    and match["remaining"] <= max(threshold, 1)
+                )
+                or (
+                    row["provider"] == "codex"
+                    and meta.get("ordinary_allowed") is False
+                )
+            )
+            new_reset = match["resets_at"]
+            # Only track live shifts while the bucket is still constrained; if the bucket
+            # rolled into a brand-new replenished cycle, _release_holds releases it early.
+            if not still_constrained or abs(new_reset - availability["resume_after"]) < 60:
+                continue
+            db.execute(
+                "UPDATE member_availability SET resume_after=? WHERE member_id=? AND revision=?",
+                (new_reset, row["member_id"], availability["revision"]),
+            )
+            quota_row = db.execute(
+                "SELECT observations FROM member_quota WHERE member_id=? AND availability_revision=?",
+                (row["member_id"], availability["revision"]),
+            ).fetchone()
+            if quota_row:
+                obs = json.loads(quota_row["observations"])
+                for item in obs:
+                    if item.get("bucket") == bucket:
+                        item["resets_at"] = new_reset
+                db.execute(
+                    "UPDATE member_quota SET observations=? WHERE member_id=? AND availability_revision=?",
+                    (
+                        json.dumps(obs, ensure_ascii=False),
+                        row["member_id"],
+                        availability["revision"],
+                    ),
+                )
 
     def _release_holds(self, db, rows, stamp, threshold):
         """End an explicit hold once fresh native evidence shows work can continue.
@@ -1109,19 +1342,7 @@ class QuotaStore:
                 if expired
                 else availability["updated"]
             )
-            sources = [  # every fresh verified reading of this member or its account
-                r
-                for r in db.execute(
-                    "SELECT * FROM native_quota_sources WHERE provider=? AND association='verified'",
-                    (row["provider"],),
-                )
-                if (
-                    r["member_id"] == row["member_id"]
-                    or (row["account_key"] and r["account_key"] == row["account_key"])
-                )
-                and r["observed_at"] <= stamp
-                and stamp - r["observed_at"] < FRESH_SECONDS
-            ]
+            sources = self._fresh_account_sources(db, row, stamp)
             related = [  # those taken after the hold was recorded (and after its end)
                 r
                 for r in sources

@@ -14,6 +14,7 @@ from .identity import ConnectionIdentity
 from .availability import Availability
 from .peers import PeerStore
 from .peer_tools import register
+from .quota_alerts import attach_mcp_quota_alert
 from .checkouts import project_path
 from .store import CLAUDE_ALIASES, Store, TeamError, conversation_uuid
 
@@ -146,7 +147,7 @@ def serve(state, provider):
         result = inspect(current, include_closed=include_closed)
         result.update(peers.overview(current, include_closed=include_closed))
         result["availability"] = Availability(store).get(current)
-        return result
+        return attach_mcp_quota_alert(store.state, current, result)
 
     @mcp.tool()
     def team_availability(

@@ -18,6 +18,7 @@ CLAUDE_ALIASES = (
     "claude-ai-test",
     "claude-pathology",
     "claude-system",
+    "claude-academia",
 )
 
 

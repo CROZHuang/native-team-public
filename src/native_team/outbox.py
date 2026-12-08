@@ -1,10 +1,52 @@
 """One durable wake per native Codex recipient, across old and flat-team work."""
 
+import json
 import time
 
-from .schema import available
+from .quota_store import applicable
+from .schema import available, has_native_quota
 from .store import TeamError, new_id
 from .availability import read_availability
+
+
+def _codex_reset_still_ahead(db, actor, availability, stamp):
+    """Defer waking an expired explicit cooldown if verified quota readings show resets_at is still ahead."""
+    if (
+        availability.get("status") != "cooldown"
+        or not availability.get("resume_due")
+        or not has_native_quota(db)
+    ):
+        return False
+    own = db.execute(
+        "SELECT * FROM native_quota_sources WHERE member_id=? AND provider='codex' AND association='verified'",
+        (actor,),
+    ).fetchone()
+    if own is None:
+        return False
+    sources = [own]
+    if own["account_key"]:
+        sources = db.execute(
+            "SELECT * FROM native_quota_sources WHERE provider='codex' AND association='verified' AND (member_id=? OR account_key=?)",
+            (actor, own["account_key"]),
+        ).fetchall()
+    newest = max(sources, key=lambda r: r["observed_at"])
+    try:
+        meta = json.loads(newest["snapshot"])
+    except (ValueError, TypeError):
+        return False
+    ordinary_blocked = meta.get("ordinary_allowed") is False
+    for window in meta.get("windows", []):
+        if not isinstance(window, dict) or not applicable(window, "codex", own["model"]):
+            continue
+        reset = window.get("resets_at")
+        exhausted = (
+            ordinary_blocked
+            or bool(window.get("blocked"))
+            or window.get("remaining") == 0
+        )
+        if exhausted and isinstance(reset, (int, float)) and reset > stamp:
+            return True
+    return False
 
 
 class Outbox:
@@ -35,7 +77,9 @@ class Outbox:
         with self.store.readonly() as db:
             modern = available(db)
             availability = read_availability(db, actor)
-            if availability["held"]:
+            if availability["held"] or _codex_reset_still_ahead(
+                db, actor, availability, time.time()
+            ):
                 return None
             if modern:
                 legacy_states = [
@@ -74,7 +118,9 @@ class Outbox:
             # Recheck under the same writer transaction that reserves the send. A cooldown
             # arriving between inspections must not allow a new native notification.
             availability = read_availability(db, actor)
-            if availability["held"]:
+            if availability["held"] or _codex_reset_still_ahead(
+                db, actor, availability, time.time()
+            ):
                 return None
             # An accepted or uncertain native enqueue may still wake the same conversation.
             # New messages remain durable but do not produce a storm while receipt is unknown.

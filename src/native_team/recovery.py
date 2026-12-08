@@ -224,6 +224,22 @@ def _incident(db, member, policy):
         if applicable(w, "agy", own["model"])
     }
     blocking = current_blocking(json.loads(policy["blocking_windows"]), "agy", own["model"])
+    if own["account_key"] and blocking:
+        peers = db.execute(
+            """SELECT snapshot FROM native_quota_sources
+               WHERE provider='agy' AND association='verified' AND account_key=? AND observed_at>?
+               ORDER BY observed_at ASC""",
+            (own["account_key"], driver["observed_at"]),
+        ).fetchall()
+        for peer in peers:
+            for w in json.loads(peer["snapshot"]).get("windows", []):
+                if (
+                    w.get("bucket") in blocking
+                    and applicable(w, "agy", own["model"])
+                    and (w.get("remaining") == 0 or w.get("blocked"))
+                    and w.get("resets_at") is not None
+                ):
+                    windows[w["bucket"]] = w
     resets = [windows.get(bucket, {}).get("resets_at") for bucket in blocking]
     reset = max(resets) if resets and all(r is not None for r in resets) else None
     key = hashlib.sha256(

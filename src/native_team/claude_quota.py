@@ -40,6 +40,27 @@ def status_windows(payload):
         }
 
 
+def _is_machine_shared(directory):
+    try:
+        spec = read_private_metadata(directory / "claude-shared-account.json", 4096)
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+    return isinstance(spec, dict) and spec.get("scope") == "machine"
+
+
+def read_standalone_observation(path):
+    value = read_private_metadata(path, 16384)
+    if (
+        not isinstance(value, dict)
+        or value.get("member_id") != "__standalone__"
+        or not isinstance(value.get("session_key"), str)
+        or not isinstance(value.get("metadata"), dict)
+        or value["metadata"].get("provider") != "claude"
+    ):
+        raise ValueError("Invalid standalone Claude quota observation")
+    return value
+
+
 def capture(payload, state, *, now=None):
     """Match the callback UUID before storing anything. A repaint is not a fresh quota reading."""
     stamp = time.time() if now is None else now
@@ -66,13 +87,21 @@ def capture(payload, state, *, now=None):
         except LedgerTooNew:
             return  # a newer Native Team owns the ledger; the status line already went through
         member = db.execute(TARGETS + " AND m.native_id=?", (session,)).fetchone()
+    standalone = False
     if member is None:
-        return
+        if not _is_machine_shared(directory):
+            return
+        standalone = True
     key = (directory / "identity.key").read_bytes()
     if len(key) != 32:
         raise ValueError("Invalid local quota identity key")
     digest = pseudonym(key, "claude-session", session)
-    path = directory / f"claude-{digest}.json"
+    path = (
+        directory / "standalone-claude.json"
+        if standalone
+        else directory / f"claude-{digest}.json"
+    )
+    member_id = "__standalone__" if standalone else member[0]
     # Concurrent repaints cannot replace a newer observation with an older callback.
     fd = os.open(
         path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
@@ -83,7 +112,11 @@ def capture(payload, state, *, now=None):
         except BlockingIOError:
             return  # A later native repaint can observe a contended update.
         try:
-            old = read_observation(path, member[0], digest)
+            old = (
+                read_standalone_observation(path)
+                if standalone
+                else read_observation(path, member_id, digest)
+            )
         except (FileNotFoundError, ValueError):
             old = {}
         if stamp < old.get("received_at", 0):
@@ -136,7 +169,7 @@ def capture(payload, state, *, now=None):
         atomic_json(
             path,
             {
-                "member_id": member[0],
+                "member_id": member_id,
                 "session_key": digest,
                 "model": model_id,
                 "metadata": meta,

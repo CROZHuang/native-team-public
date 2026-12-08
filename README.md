@@ -55,6 +55,37 @@ as historical. In agy, `/usage` requests a fresh provider reading. Claude Code s
 usage windows when available. These local cards work independently of the team's
 notification monitor and quota recovery. They do not change the team's availability.
 
+### Cross-session quota policy and proactive alerts
+
+When background quota collection is enabled (`native-team quota --enable`), the monitor
+tracks account-level limits across enrolled teammates and standalone interactive windows:
+
+- **Account-wide pooling and fallbacks**: Enrolled sessions share the freshest reading
+  from the same verified account (or an owner-confirmed `quota/claude-shared-account.json`
+  group). Unenrolled standalone agy and Claude Code status-line callbacks also contribute
+  fresh account windows without enrolling those conversations. When no persistent Codex
+  control socket is running, the collector falls back to `codex app-server --listen stdio://`
+  without making a model call.
+- **Split weekly vs. 5-hour watermarks**: Optional thresholds in `quota/config.json`
+  (`reserve_percent`, `warning_percent`, `critical_percent`, `manage_claude`,
+  `primary_teams`) separate multi-day weekly budgets from short 5-hour burst limits.
+  For example, with `reserve_percent: 14`, `warning_percent: 7`, and `critical_percent: 1`:
+  - **Weekly windows (`14% / 7% / 1%`)**: At or below `14%`, new task dispatch on
+    non-primary teams pauses to preserve interactive headroom while already claimed
+    `working` tasks finish. At or below `7%`, peers enter `conserve` posture (deferring
+    optional milestone wakes). At or below `1%`, active MCP tool responses attach a
+    deduplicated `quota_alert` instructing the session to checkpoint its board or task
+    and record `cooldown` before hitting `0%`.
+  - **5-hour windows (`7% / 1%`)**: Short burst windows never freeze cross-team weekly
+    dispatch; they trigger `conserve` at `7%` and a short checkpoint `cooldown` at `1%`
+    until the 5-hour reset.
+- **Dynamic reset tracking and hooks**: Window-bound holds, recovery schedules, and
+  Codex wake guards track shifting provider `resets_at` timestamps in both directions
+  and defer wakes until post-reset verification succeeds. Optional read-only CLI hooks
+  (`native-team agy-quota-hook` for agy `PreInvocation` and `native-team claude-quota-hook`
+  for Claude Code `UserPromptSubmit`) emit one deduplicated reminder when a window crosses
+  into a stricter tier.
+
 ### Update in place
 
 ```sh

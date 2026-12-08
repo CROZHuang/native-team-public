@@ -30,6 +30,7 @@ PORTABLE_TESTS = (
     "test_monitor_portable",
     "test_update",
     "test_quota_store",
+    "test_cross_session_quota",
 )
 
 

@@ -12,7 +12,7 @@ import time
 from .claude_quota import MAX_INPUT, read_private_metadata, status_windows
 from .file_locks import acquire_exclusive_nowait
 from .quota_capture import agy_metadata, atomic_json, finite, pseudonym, text
-from .quota_native import capture_directory, codex_metadata
+from .quota_native import capture_directory, codex_metadata, find_codex_binary
 from .quota_store import FRESH_SECONDS, applicable
 
 
@@ -153,11 +153,7 @@ def statusline_stream(source, state, provider, renderer):
 def read_codex_windows(command=None, timeout=10):
     """Read the CLI account's rate-limit metadata over its native stdio protocol."""
     if command is None:
-        binary = (
-            (shutil.which("codex.exe") or shutil.which("codex.cmd"))
-            if os.name == "nt"
-            else shutil.which("codex")
-        )
+        binary = find_codex_binary()
         if not binary:
             raise FileNotFoundError("Codex CLI unavailable")
         command = [binary, "app-server", "--listen", "stdio://"]
