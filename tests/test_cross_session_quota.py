@@ -33,7 +33,24 @@ from native_team.quota_store import QuotaStore, native_member_view
 from native_team.recovery import Recovery, process_instance, read_recovery
 from native_team.store import TeamError
 from test_peers import PeerFixture
-from test_quota_native import agy_payload
+
+
+def agy_payload(**changes):
+    return {
+        "conversation_id": "native-test-session",
+        "email": "private@example.test",
+        "model": {"id": "Gemini 4 Neon"},
+        "quota": {
+            "gemini-five-hour": {
+                "remaining_fraction": 0.08,
+                "reset_time": "2030-01-01T00:00:00Z",
+            }
+        },
+        "transcript_path": "/private/must-not-be-copied",
+        "conversation_title": "private title",
+        "access_token": "must-not-be-copied",
+        **changes,
+    }
 
 
 class CrossSessionQuotaTests(PeerFixture):
