@@ -4,8 +4,7 @@
   const { t, locale } = window.nativeTeamI18n;
   const source = window.nativeTeamSource;
   let teams = [];
-  const localQuota = { data: null, loading: false, error: "", started: false };
-  const tabs = ["overview", "tasks", "activity", "workflow", "quota", "memory"];
+  const tabs = ["overview", "tasks", "activity", "workflow", "memory"];
   const teamStates = { active: t("协作中"), paused: t("已暂停"), done: t("已完成"), cancelled: t("已取消") };
   const taskStates = { ready: t("待开始"), working: t("进行中"), review: t("待评审"), accepted: t("已验收"), blocked: t("受阻"), cancelled: t("已取消") };
   const decisionStates = { pending: t("待判断"), proposed: t("待回应"), disputed: t("有异议"), agreed: t("已确定"), superseded: t("已被替代") };
@@ -96,7 +95,6 @@
 
   async function refreshRecords(refreshDirectory = true, background = false) {
     if (state.loading || (background && refreshPause())) return;
-    if (source.live && state.tab === "quota") void refreshLocalQuota();
     cancelPagination();
     if (!background) cancelDetail();
     const version = ++requestVersion;
@@ -202,10 +200,10 @@
   }
 
   function navigate(teamId, tab, updateHistory = true) {
+    const nextTab = tabs.includes(tab) ? tab : "overview";
     const teamChanged = state.teamId !== teamId;
-    const reopenQuota = tab === "quota" && state.tab !== tab && localQuota.started && source.live;
     if ($("#detail-dialog").open) $("#detail-dialog").close();
-    if (state.teamId !== teamId || state.tab !== tab) { cancelPagination(); cancelDetail(); }
+    if (state.teamId !== teamId || state.tab !== nextTab) { cancelPagination(); cancelDetail(); }
     if (state.teamId !== teamId) {
       controller?.abort();
       requestVersion += 1;
@@ -217,12 +215,11 @@
       state.activityQuery = "";
     }
     state.teamId = teamId;
-    state.tab = tab;
-    const route = `#${teamId}/${tab}`;
+    state.tab = nextTab;
+    const route = `#${teamId}/${nextTab}`;
     if (updateHistory && location.hash !== route) history.pushState(null, "", route);
     handledRoute = location.hash;
     render();
-    if (reopenQuota) void refreshLocalQuota();
     if (state.teamId && (!team()?.loaded || (teamChanged && source.live))) void refreshRecords(false);
   }
 
@@ -312,38 +309,79 @@
     return `<span class="avatar avatar-${key}" data-provider="${key}" title="${esc(providerLabel(provider))}">${glyph}</span>`;
   }
 
+  function windowHorizon(provider, window, observedAt) {
+    const bucket = String(window?.bucket || "").toLowerCase();
+    const duration = Number(window?.duration_minutes);
+    if (Number.isFinite(duration) && duration > 0) return duration >= 1440 ? "weekly" : "5h";
+    if (["weekly", "seven_day", "7d", "week"].some((k) => bucket.includes(k))) return "weekly";
+    if (["5h", "five_hour", "five-hour", "hour"].some((k) => bucket.includes(k))) return "weekly" === bucket ? "weekly" : "5h";
+    const ref = Number.isFinite(window?.observed_at) ? window.observed_at : observedAt;
+    if (Number.isFinite(window?.resets_at) && Number.isFinite(ref) && window.resets_at - ref > 6 * 3600) return "weekly";
+    return providerKey(provider) === "codex" && bucket.endsWith("/primary") ? "weekly" : "5h";
+  }
+
+  function memberQuotaAlert(member, readAt) {
+    const value = member.availability;
+    const quota = member.native_quota;
+    const stamp = Number.isFinite(readAt) ? readAt : Date.now() / 1000;
+    const policyReset = Number.isFinite(quota?.policy?.resets_at) && quota.policy.resets_at > 0 ? quota.policy.resets_at : null;
+    if (value?.held && value.recorded_by === "native quota monitor") {
+      return {
+        kind: "cooldown",
+        label: policyReset ? t("额度冷却 · 预计重置 {0}（待原生确认）", source.date(policyReset)) : t("额度冷却 · 等待原生客户端确认恢复"),
+      };
+    }
+    if (value?.resume_due) {
+      return { kind: "verify", label: t("已到记录的重置时间 · 额度待验证") };
+    }
+    if (value?.held) {
+      return {
+        kind: "cooldown",
+        label: value.resume_after == null ? t("额度冷却 · 恢复时间未知") : t("额度冷却 · 记录的恢复时间 {0}", source.date(value.resume_after)),
+      };
+    }
+    let best = null;
+    if (quota?.association === "verified" && Array.isArray(quota.windows)) {
+      for (const w of quota.windows) {
+        if (!w || w.disabled || w.applies === false || !Number.isFinite(w.remaining)) continue;
+        const rst = Number.isFinite(w.resets_at) && w.resets_at > 0 ? w.resets_at : null;
+        if (rst != null && stamp >= rst) continue;
+        if (w.stale && rst == null) continue;
+        const horizon = windowHorizon(member.provider, w, quota.observed_at);
+        const tier = w.remaining <= 1 ? ["critical", 3] : w.remaining <= 7 ? ["conserve", 2] : (horizon === "weekly" && w.remaining <= 14) ? ["reserve", 1] : null;
+        if (!tier) continue;
+        if (!best || tier[1] > best.rank || (tier[1] === best.rank && (rst ?? Infinity) < (best.reset ?? Infinity))) {
+          best = { kind: tier[0], rank: tier[1], reset: rst };
+        }
+      }
+    }
+    if (best?.kind === "critical") {
+      return { kind: "critical", label: best.reset ? t("额度临界预警 · 预计重置 {0}", source.date(best.reset)) : t("额度临界预警 · 请尽快保存检查点") };
+    }
+    if (best?.kind === "conserve" || value?.posture === "conserve") {
+      const rst = best?.reset ?? policyReset;
+      return { kind: "conserve", label: rst ? t("节省额度 · 预计重置 {0}", source.date(rst)) : t("节省额度 · 必要交接照常通知") };
+    }
+    if (best?.kind === "reserve") {
+      return { kind: "reserve", label: best.reset ? t("周额度预留预警 · 预计重置 {0}", source.date(best.reset)) : t("周额度预留预警 · 暂缓非主力新派单") };
+    }
+    return null;
+  }
+
   function memberRows(item) {
-    return item.members.map((member) => `
+    return item.members.map((member) => {
+      const alertLabel = !closed(item) ? availabilityLabel(member, item) : "";
+      return `
       <button class="member-row" type="button" data-detail="member" data-id="${esc(member.id)}">
         <span class="member-identity">${providerAvatar(member.provider)}<span><strong>${esc(member.id)}</strong><span class="provider">${esc(providerLabel(member.provider))}<span>${closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : t("已登记")}</span></span></span></span>
-        <span class="member-work"><strong>${esc(member.lane)}</strong><span>${esc(member.current)}</span>${!closed(item) && availabilityLabel(member) ? `<span class="availability-label ${member.availability?.status === "ready" && member.availability?.posture !== "conserve" ? "availability-ready" : ""}">${esc(availabilityLabel(member))}</span>` : ""}</span>
+        <span class="member-work"><strong>${esc(member.lane)}</strong><span>${esc(member.current)}</span>${alertLabel ? `<span class="availability-label">${esc(alertLabel)}</span>` : ""}</span>
         <span class="member-next"><span class="field-label">${t("下一步")}</span><span>${esc(member.next)}</span><span class="report-time">${t("记录于 {0}", esc(member.reported))}</span>${!closed(item) && waitingLines(member).length ? `<span class="waiting-label">${esc(waitingLines(member).join(t("；")))}</span>` : ""}</span>
-      </button>`).join("");
+      </button>`;
+    }).join("");
   }
 
-  function availabilityLabel(member) {
-    const value = member.availability;
-    if (member.provider === "claude" && member.native_quota && !value?.held && (!value?.recorded || value.posture === "unknown")) return t("订阅额度按会话观测");
-    if (!value?.recorded) return "";
-    if (value.held && value.recorded_by === "native quota monitor") return t("额度冷却 · 等待原生客户端确认恢复");
-    if (value.resume_due) return t("已到记录的重置时间 · 额度待验证");
-    if (value.held) return value.resume_after == null ? t("额度冷却 · 恢复时间未知") : t("额度冷却 · 记录的恢复时间 {0}", source.date(value.resume_after));
-    if (value.posture === "conserve") return t("节省额度 · 必要交接照常通知");
-    if (value.posture === "unknown") {
-      const quota = member.native_quota;
-      return quota?.association === "verified" && quota.stale ? t("额度待刷新 · 未暂停协作") : t("额度未知 · 未暂停协作");
-    }
-    return t("已记录可继续 · 非在线检测");
-  }
-
-  function quotaObservations(value) {
-    const observations = value?.observations;
-    if (!Array.isArray(observations) || !observations.length) return `<p class="muted">${t("没有剩余额度观测记录。")}</p>`;
-    const scopes = { account: t("账户"), model: t("模型"), window: t("用量窗口") };
-    return `<ul class="quota-observations">${observations.map((item) => {
-      const remaining = item.remaining == null ? t("未提供余额") : `${item.remaining}${item.unit === "percent" ? "%" : ` ${item.unit}`}`;
-      return `<li><strong>${esc(scopes[item.scope] || item.scope)} · ${esc(item.bucket)}</strong><p>${item.stale ? t("快照已失效 · 当前余额未知；历史观测：") : t("观测时剩余：")}${esc(remaining)}</p><p class="view-note">${t("来源：{0}", esc(item.source))}<br>${t("观测于 {0} · 本次读取时距观测 {1}", esc(source.date(item.observed_at)), age(Math.max(0, item.age_seconds || 0)))}<br>${t("有效期至 {0} · 记录的重置时间：{1}", esc(source.date(item.expires_at)), item.resets_at == null ? t("未知") : esc(source.date(item.resets_at)))}</p></li>`;
-    }).join("")}</ul><p class="view-note">${t("快照不是实时余额，也不为会话预留额度；多个窗口可能共享同一账户，不能把数字相加。重置时间仅供参考，不会自动解除冷却。")}</p>`;
+  function availabilityLabel(member, item) {
+    return memberQuotaAlert(member, item?.read_at)?.label || "";
   }
 
   function waitingLines(member) {
@@ -358,8 +396,12 @@
   function memberAvailabilityDetail(member, item) {
     if (!source.live || closed(item)) return "";
     const value = member.availability;
+    const alert = memberQuotaAlert(member, item?.read_at);
     const origin = value?.recorded_by === "native quota monitor" ? t("程序采集的原生额度状态，无需模型上报；到期仍需新的恢复证据。") : t("这是成员或用户登记的信息，不是服务商配额查询；到期不代表额度已恢复。");
-    return `<section><h3>${t("当前额度记录")}</h3><p>${esc(availabilityLabel(member) || t("未记录额度限制"))}</p>${value?.reason ? `<p>${esc(value.recorded_by === "native quota monitor" ? t(value.reason) : value.reason)}</p>` : ""}<p class="view-note">${value?.recorded ? t("记录于 {0} · {1}。", esc(source.date(value.updated)), esc(value.recorded_by)) : ""}${origin}</p></section><section><h3>${t("额度观测快照")}</h3>${quotaObservations(value)}</section><section><h3>${t("等待情况")}</h3>${waitingLines(member).length ? list(waitingLines(member)) : `<p class="muted">${t("未记录待读取的重要消息或待接手、待评审任务。")}</p>`}<p class="view-note">${t("时长按本页读取时刻计算。任务等待不代表消息尚未读取；刷新可更新记录。")}</p></section>`;
+    const statusBlock = alert
+      ? `<p>${esc(alert.label)}</p>${value?.reason ? `<p>${esc(value.recorded_by === "native quota monitor" ? t(value.reason) : value.reason)}</p>` : ""}<p class="view-note">${value?.recorded ? t("记录于 {0} · {1}。", esc(source.date(value.updated)), esc(value.recorded_by)) : ""}${origin}</p>`
+      : `<p class="muted">${t("当前无额度预警，正常协作中。")}</p>`;
+    return `<section><h3>${t("额度预警状态")}</h3>${statusBlock}</section><section><h3>${t("等待情况")}</h3>${waitingLines(member).length ? list(waitingLines(member)) : `<p class="muted">${t("未记录待读取的重要消息或待接手、待评审任务。")}</p>`}<p class="view-note">${t("时长按本页读取时刻计算。任务等待不代表消息尚未读取；刷新可更新记录。")}</p></section>`;
   }
 
   function taskStatus(task) {
@@ -378,7 +420,9 @@
     const unresolved = (item.decision_counts?.proposed || 0) + (item.decision_counts?.disputed || 0);
     const lines = [];
     const cooling = item.members.filter((member) => member.state === "active" && member.availability?.held);
+    const warned = item.members.filter((member) => member.state === "active" && !member.availability?.held && memberQuotaAlert(member, item.read_at));
     if (!closed(item) && cooling.length) lines.push(`<div><span>${t("{0} 位成员已记录额度冷却；团队工作和上下文保留", cooling.length)}</span>${detailButton("member", cooling[0].id, t("查看额度记录"), "outline-button")}</div>`);
+    if (!closed(item) && warned.length) lines.push(`<div><span>${t("{0} 位成员处于额度预警状态；任务与上下文保留", warned.length)}</span>${detailButton("member", warned[0].id, t("查看额度预警"), "outline-button")}</div>`);
     if (unresolved) lines.push(`<div><span>${t("全团队有 {0} 项共同决定尚未达成一致{1}", unresolved, pending.length < unresolved ? t("，包括尚未加载的历史记录") : "")}</span><button type="button" class="outline-button" data-go-tab="memory">${t("查看决定")}</button></div>`);
     if (item.attention?.handoff_tasks || item.task_counts?.blocked) lines.push(`<div><span>${t("{0} 项任务待交接，{1} 项受阻", item.attention?.handoff_tasks || 0, item.task_counts?.blocked || 0)}</span><button type="button" class="outline-button" data-go-tab="tasks">${t("查看任务")}</button></div>`);
     if (item.attention?.deliveries) lines.push(`<div><span>${t("{0} 条未读取通知投递失败或情况未确认", item.attention.deliveries)}</span><button type="button" class="outline-button" data-go-tab="activity">${t("核对消息")}</button></div>`);
@@ -470,129 +514,6 @@
       <section class="memory-sources"><h3>${t("成果与依据")}</h3>${source.live ? (memory.taskIds.length ? `<div class="memory-evidence-links">${memory.taskIds.map((id) => detailButton("task", id, item.tasks.find((task) => task.id === id).title, "outline-button")).join("")}</div>` : `<p class="muted">${t("已加载记录中尚无已验收任务。")}</p>`) : list(memory.evidence, "memory-list")}<p class="view-note">${source.live ? t("来源为已有共享工作板、决定和任务证据；未生成 AI 总结。更早的任务可在“任务与评审”中继续加载。") : t("当前均为示例条目。真实接入后，这里应指向可检查的共享成果。")}</p></section>`;
   }
 
-  function quotaWindow(provider, window) {
-    const label = provider === "claude" ? ({ five_hour: t("5 小时"), seven_day: t("7 天") }[window.bucket] || window.bucket) : window.bucket;
-    const value = window.disabled ? t("未启用") : Number.isFinite(window.remaining)
-      ? new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 }).format(window.remaining / 100)
-      : Number.isFinite(window.amount) ? t("{0}（单位未提供）", window.amount) : t("未提供余额");
-    return `<li><strong>${esc(label)}</strong> · ${esc(value)}${window.stale ? ` · ${t("历史读数")}` : ""}
-      ${window.applies ? `<span class="view-note">${t("用于当前模型")}</span>` : ""}
-      ${Number.isFinite(window.observed_at) ? `<small>${t("观测于 {0}（{1}前）", esc(source.date(window.observed_at)), age(Math.max(0, Date.now() / 1000 - window.observed_at)))}</small>` : ""}
-      ${window.shared_from ? `<small>${t("读数来自同账户的 {0}", esc(window.shared_from))}</small>` : ""}
-      ${Number.isFinite(window.resets_at) ? `<small>${t("预计重置：{0}", esc(source.date(window.resets_at)))}</small>` : ""}</li>`;
-  }
-
-  function updateLocalQuota() {
-    const section = $("#local-quota");
-    if (!section) return;
-    const button = section.querySelector("button");
-    button.disabled = localQuota.loading;
-    button.textContent = localQuota.loading ? t("正在读取…") : t("刷新额度");
-    const status = section.querySelector("[role=status]");
-    status.textContent = localQuota.error || (localQuota.data ? t("读取于 {0}", source.date(localQuota.data.read_at)) : "");
-    const providers = localQuota.data?.providers || {};
-    section.querySelector(".quota-account-grid").innerHTML = Object.entries({ codex: "Codex CLI", agy: "agy", claude: "Claude Code" }).map(([key, name]) => {
-      const entry = providers[key];
-      const note = entry?.status === "unavailable" ? t("暂时无法获取新读数。") : key === "codex" ? t("原生账户查询") : t("最近一次原生状态栏读数");
-      const windows = entry?.windows || [];
-      return `<section class="quota-account-card"><h3>${name}</h3><p class="view-note">${note}${entry?.model ? " · " + esc(entry.model) : ""}</p>
-        ${windows.length ? `<ul>${windows.map(w => quotaWindow(key, w)).join("")}</ul>` : `<p>${t("尚无可用读数")}</p>`}</section>`;
-    }).join("");
-  }
-
-  async function refreshLocalQuota() {
-    if (localQuota.loading) return;
-    localQuota.started = true;
-    localQuota.loading = true;
-    localQuota.error = "";
-    updateLocalQuota();
-    try {
-      localQuota.data = await source.localQuota(true);
-    } catch (error) {
-      localQuota.error = error.message || t("暂时无法获取新读数。");
-    } finally {
-      localQuota.loading = false;
-      updateLocalQuota();
-    }
-  }
-
-  function renderQuota(item) {
-    if (closed(item)) return emptyContent(t("历史团队保留协作记录"), t("当前账号额度不属于这个团队的历史状态，因此不在这里显示。"));
-    const collector = item.quota_collector || {};
-    const groups = new Map();
-    const missing = [];
-    const borrowed = [];
-    const shared = collector.claude?.shared_account;
-    function claudeWindowStale(window) {
-      if (!window || window.applies !== false) return Boolean(window?.stale);
-      // An already-running older workbench forwards timestamps but ages only the whole session.
-      const age = item.read_at - window.observed_at;
-      return window.stale || (window.observed_at != null && (age < 0 || age >= (shared?.fresh_seconds ?? 300))) || (window.resets_at != null && window.resets_at <= item.read_at);
-    }
-    if (shared?.team_id === item.id) {
-      const members = item.members.filter((m) => m.provider === "claude" && m.state !== "inactive" && shared.members.includes(m.id));
-      if (members.length) {
-        const windows = new Map();
-        for (const bucket of ["five_hour", "seven_day"]) {
-          const member = members.find((m) => m.id === shared.sources[bucket]);
-          const window = member?.native_quota?.association === "verified" && member.native_quota.windows.find((w) => w.bucket === bucket);
-          const observed = window?.observed_at;
-          windows.set(bucket, { ...window, bucket, observed, stale: claudeWindowStale(window), names: window ? [member.id] : [] });
-        }
-        groups.set("shared-claude", { shared: true, provider: "claude", account: t("Claude Code 共享订阅额度"), members, windows });
-      }
-    }
-    for (const member of item.members) {
-      if (member.state === "inactive") continue;
-      if (groups.get("shared-claude")?.members.includes(member)) continue;
-      const value = member.native_quota;
-      if (!value) { missing.push(member); continue; }
-      const key = `${member.provider}:${value.account === "账户未识别" ? member.id : value.account}`;
-      const label = member.provider === "claude" ? t("Claude Code 订阅额度")
-        : value.account_key ? t("账户 {0}", value.account_key.slice(0, 8)) : t(value.account || "账户未识别");
-      if (!groups.has(key)) groups.set(key, { provider: member.provider, account: label, members: [], windows: new Map() });
-      const group = groups.get(key);
-      group.members.push(member);
-      for (const window of value.windows) {
-        if (window.shared_from) { borrowed.push([group, member, window]); continue; }
-        const stale = member.provider === "claude" ? claudeWindowStale(window) : window.stale;
-        const key = JSON.stringify([window.bucket, window.remaining, window.amount, window.resets_at, window.disabled, stale]);
-        const observed = window.observed_at ?? (member.provider === "claude" ? null : value.observed_at);
-        if (!group.windows.has(key)) group.windows.set(key, { ...window, stale, names: [], observed, applies: false });
-        const row = group.windows.get(key);
-        row.names.push(member.id);
-        if (observed != null) row.observed = Math.max(row.observed ?? observed, observed);
-        row.applies ||= window.applies;
-      }
-    }
-    // An idle member's borrowed reading only shows when no member of the same card
-    // observed that window itself; the idle member stays listed on the card.
-    for (const [group, member, window] of borrowed) {
-      if ([...group.windows.values()].some((row) => row.bucket === window.bucket && !row.shared_from)) continue;
-      const stale = member.provider === "claude" ? claudeWindowStale(window) : window.stale;
-      const key = JSON.stringify([window.bucket, window.remaining, window.amount, window.resets_at, window.disabled, stale, window.shared_from]);
-      if (!group.windows.has(key)) group.windows.set(key, { ...window, stale, names: [], observed: window.observed_at ?? null, applies: false });
-      const row = group.windows.get(key);
-      row.names.push(member.id);
-      row.applies ||= window.applies;
-    }
-    const cards = [...groups.values()].map((group) => `<section class="quota-account-card"><div class="section-heading"><div><span class="eyebrow">${esc(group.provider)}</span><h3>${esc(group.account)}</h3></div><span class="section-meta">${t("{0} 个已关联成员", group.members.length)}</span></div>
-      ${group.shared ? `<div class="memory-report-links">${group.members.map((m) => detailButton("member", m.id, m.id + (m.availability?.held ? t("（冷却中）") : ""), "outline-button")).join("")}</div>` : `<div class="quota-members">${group.members.map((member) => `<div>${detailButton("member", member.id, member.id)}<span>${esc(member.native_quota.model || t("模型未提供"))}</span><p>${esc(availabilityLabel(member) || t("等待额度判断"))}</p>${member.native_quota.association !== "verified" ? `<p class="quota-warning">${t("原生会话已变化，关联待重新确认。")}</p>` : ""}</div>`).join("")}</div>`}
-      <div class="quota-windows">${[...group.windows.values()].map((window) => {
-        const claude = group.provider === "claude";
-        const label = claude ? ({ five_hour: t("5 小时"), seven_day: t("7 天") }[window.bucket] || window.bucket) : window.bucket;
-        const amount = claude && window.remaining == null ? t("未提供") : window.disabled ? t("未启用") : window.stale ? t("待刷新") : window.remaining != null ? `${Number(window.remaining.toFixed(1))}%` : window.amount != null ? t("{0}（单位未提供）", window.amount) : t("未知");
-        return `<div class="quota-window ${!window.disabled && !window.stale && window.remaining === 0 ? "quota-exhausted" : ""}"><div><strong>${esc(label)}</strong><span>${claude ? t("订阅额度剩余") : window.applies ? t("用于当前模型") : t("其他额度窗口")}</span></div><strong class="quota-amount">${esc(amount)}</strong><p>${t("预计重置：{0}", window.resets_at == null ? t("未提供") : esc(source.date(window.resets_at)))}</p>${window.names.length ? `<p class="view-note">${t("{0}来源成员：{1}{2}", window.observed == null ? "" : `${t("观测于 {0}（{1}前）", esc(source.date(window.observed)), age(Math.max(0, Date.now() / 1000 - window.observed)))}<br>`, esc(window.names.join(t("、"))), window.shared_from ? t("（会话空闲，读数来自同账户的 {0}）", esc(window.shared_from)) : "")}</p>` : ""}</div>`;
-      }).join("") || `<p class="muted">${t("原生客户端尚未提供额度窗口。")}</p>`}</div></section>`).join("");
-    const monitorBadge = item.monitor?.running === false ? badge(t("通知服务未运行"), "blocked") : item.monitor?.status === "unresponsive" ? badge(t("通知服务无响应"), "blocked") : item.monitor?.status === "degraded" ? badge(t("通知服务部分降级"), "pending") : item.monitor?.running === true ? badge(t("通知服务运行中"), "active") : "";
-    return `<div class="section-heading panel-intro"><div><h2>${t("账户与额度")}</h2><p>${t("登录由原生客户端管理。这里自动接收额度状态，无需模型主动上报。")}</p></div><div>${monitorBadge} ${badge(collector.enabled ? t("自动采集已启用") : t("自动采集未启用"), collector.enabled ? "active" : "paused")}</div></div>
-      <div class="quota-source-status">${Object.entries({ codex: "Codex", agy: "agy", claude: "Claude Code" }).map(([provider, label]) => { const value = collector[provider]; return `<p><strong>${label}</strong><span>${esc(source.collectorDetail(value?.detail) || t("等待首次原生数据"))}</span>${value?.checked_at ? `<small>${t("检查于 {0}", esc(source.date(value.checked_at)))}</small>` : ""}</p>`; }).join("")}</div>
-      <p class="view-note">${t("同一账户由多个窗口共享，数字不能相加。灰色“待刷新”表示当前余额未知；重置时间经过不会自动解除冷却。")}</p>
-      <div class="quota-account-grid">${cards}</div>
-      ${missing.length ? `<section class="quota-account-card"><h3>${t("等待关联的成员")}</h3><p>${t("尚未收到可确认属于这些会话的原生额度数据。")}</p><div class="memory-report-links">${missing.map((member) => detailButton("member", member.id, member.id, "outline-button")).join("")}</div></section>` : ""}
-      <p class="view-note">${t("账户名称是本机生成的标识，不保存登录密码、令牌或私人聊天。agy 的状态栏快照可能是客户端缓存；余额不变时不会因重复渲染而延长有效期。")}</p>`;
-  }
-
   function renderPanel() {
     preserveView(renderPanelContents);
   }
@@ -606,9 +527,7 @@
       $(`#panel-${tab}`).hidden = !active;
     });
     const panel = $(`#panel-${state.tab}`);
-    if (state.tab === "quota" && source.live && !item?.loaded) {
-      panel.innerHTML = "";
-    } else if (!item?.loaded) {
+    if (!item?.loaded) {
       panel.innerHTML = state.error
         ? emptyContent(t("暂时无法读取团队记录"), state.error) + `<div class="empty-action"><button type="button" class="outline-button" data-refresh>${t("重新读取")}</button></div>`
         : state.loading ? emptyContent(t("正在读取本机记录…"), t("读取不会唤醒成员或确认消息。"))
@@ -624,16 +543,9 @@
       } else {
         panel.innerHTML = state.tab === "workflow"
           ? workflow.render(item, state.workflowMode, panel.clientWidth)
-          : ({ overview: renderOverview, tasks: renderTasks, activity: renderActivity, memory: renderMemory, quota: renderQuota })[state.tab](item);
+          : ({ overview: renderOverview, tasks: renderTasks, activity: renderActivity, memory: renderMemory })[state.tab](item);
       }
       panel.dataset.teamId = item.id;
-    }
-    if (state.tab === "quota" && source.live) {
-      panel.insertAdjacentHTML("afterbegin", `<section id="local-quota"><div class="section-heading"><div><h2>${t("本机客户端额度")}</h2>
-        <p>${t("Codex 查询当前账户。agy 和 Claude Code 显示最近上报的状态栏读数。")}</p></div>
-        <button type="button" class="outline-button" data-refresh-quota>${t("刷新额度")}</button></div><p class="view-note" role="status"></p><div class="quota-account-grid"></div></section>`);
-      updateLocalQuota();
-      if (!localQuota.started) void refreshLocalQuota();
     }
   }
 
@@ -792,7 +704,6 @@
     if (button.dataset.detail) openDetail(button.dataset.detail, button.dataset.id, button);
     if (button.dataset.loadMore) void loadMore(button.dataset.loadMore);
     if (button.hasAttribute("data-refresh")) void refreshRecords();
-    if (button.hasAttribute("data-refresh-quota")) void refreshLocalQuota();
     if (button.hasAttribute("data-retry")) {
       state.scenario = "normal";
       $("#scenario").value = "normal";

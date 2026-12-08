@@ -11,11 +11,17 @@ const files = { "index.html": "text/html", "styles.css": "text/css", "mark.svg":
 const pageOf = items => ({ items, total: items.length, next_cursor: null });
 const team = {
   id: "test", name: "待评审", project: "/sample", purpose: "A sample", state: "active", read_at: 1700000000,
-  members: [{ alias: "sample", provider: "codex", state: "active" }],
+  members: [{
+    alias: "sample", provider: "codex", state: "active",
+    availability: { recorded: true, held: false, resume_due: false, status: "ready", posture: "normal", recorded_by: "native quota monitor" },
+    native_quota: {
+      provider: "codex", association: "verified", observed_at: 1700000000,
+      windows: [{ bucket: "codex/primary", remaining: 12, resets_at: 1700086400, duration_minutes: 10080, applies: true, stale: false }]
+    }
+  }],
   decisions: pageOf([]), task_counts: { review: 1 },
   tasks: pageOf([{ id: "task-1", brief: "待评审", state: "review", owner: "sample", reviewer: "peer", writes: [] }]),
-  activity: pageOf([{ id: "event-1", kind: "direct", author: "sample", body: "待评审 {0}", created: 1700000000 }]),
-  quota_collector: { claude: { detail: "2 个已登记会话，1 个已收到原生状态栏快照。有 1 份快照未通过校验。" } }
+  activity: pageOf([{ id: "event-1", kind: "direct", author: "sample", body: "待评审 {0}", created: 1700000000 }])
 };
 
 test("switch workbench language and preserve original records and route", async () => {
@@ -62,19 +68,19 @@ test("switch workbench language and preserve original records and route", async 
     assert.equal(await page.locator(".task-row strong").textContent(), "待评审");
     await page.reload();
     for (const [tab, heading] of [["Overview", "Member workstreams"], ["Tasks & reviews", "Task assignments and reviews"],
-      ["Activity", "Shared activity"], ["Workflow", "Team workflow"], ["Accounts & quota", "Accounts & quota"], ["Team memory", "Team memory"]]) {
+      ["Activity", "Shared activity"], ["Workflow", "Team workflow"], ["Team memory", "Team memory"]]) {
       await page.getByRole("tab", { name: tab }).click();
       await page.getByRole("tabpanel").getByRole("heading", { name: heading, exact: true }).waitFor();
     }
-    await page.getByRole("tab", { name: "Accounts & quota" }).click();
-    await page.getByText("Registered sessions: 2. Sessions with status-line readings: 1. Snapshots that failed validation: 1.").waitFor();
-    await page.locator("#local-quota").getByText(/gemini-weekly.*0%.*Last known reading/).waitFor();
-    const priorReads = quotaReads;
-    await page.getByRole("button", { name: "Refresh quotas" }).click();
-    await page.locator("#local-quota").getByText(new RegExp("codex/primary.*" + (99 - priorReads) + "%")).waitFor();
-    // Every reading shows how old it is, and a borrowed one names its source.
-    await page.locator("#local-quota small").getByText(/^Observed at .+ \(\d+ d ago\)$/).first().waitFor();
-    await page.locator("#local-quota small").getByText("Reading from agy-pathology on the same account").first().waitFor();
+    assert.equal(await page.locator("#tab-quota").count(), 0);
+    assert.equal(await page.locator("#panel-quota").count(), 0);
+    await page.getByRole("tab", { name: "Overview" }).click();
+    await page.locator(".attention-strip").getByText("Members with active quota alerts: 1. Team work and context are retained.").waitFor();
+    await page.locator(".availability-label").getByText(/^Weekly quota reserve · expected reset at /).waitFor();
+    assert.equal((await page.locator("#panel-overview").textContent()).includes("12%"), false);
+    await page.getByRole("button", { name: "View quota alert" }).click();
+    await page.getByRole("dialog").getByRole("heading", { name: "Quota alert status" }).waitFor();
+    await page.getByRole("button", { name: "Close details" }).click();
     await page.getByRole("tab", { name: "Activity" }).click();
     await page.getByRole("button", { name: "待评审 {0}", exact: true }).click();
     await page.getByRole("dialog").getByRole("heading", { name: "待评审 {0}" }).waitFor();
@@ -84,10 +90,6 @@ test("switch workbench language and preserve original records and route", async 
     scenario = "empty";
     await page.goto("http://127.0.0.1:31235/");
     await page.getByRole("heading", { name: "No teams registered yet" }).waitFor();
-    await page.getByRole("tab", { name: "Accounts & quota" }).click();
-    await page.getByRole("heading", { name: "Local client quotas" }).waitFor();
-    await page.locator("#local-quota").getByText("gemini-weekly").waitFor();
-    await page.getByRole("tab", { name: "Overview" }).click();
     await page.getByRole("button", { name: "About", exact: true }).click();
     await page.getByRole("dialog").getByRole("heading", { name: "About the workbench" }).waitFor();
     await page.keyboard.press("Escape");
