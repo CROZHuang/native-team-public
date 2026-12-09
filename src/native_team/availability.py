@@ -5,7 +5,7 @@ import json
 import math
 import time
 
-from .schema import has_availability, has_quota
+from .schema import has_availability, has_quota, has_quota_holds
 from .store import TeamError, checked
 
 
@@ -101,6 +101,22 @@ def read_availability(db, actor, *, now=None):
                 "current_remaining": None if stale else observation["remaining"],
             }
         )
+    # W1: the monitor's automatic quota hold, shown only while it lasts. It never
+    # changes `held`, which stays the explicit (operator or exhausted) state.
+    hold = (
+        db.execute(
+            "SELECT hold_until,kind,binding FROM native_quota_holds WHERE member_id=?",
+            (actor,),
+        ).fetchone()
+        if has_quota_holds(db)
+        else None
+    )
+    if hold and hold["hold_until"] is not None and stamp < hold["hold_until"]:
+        result["quota_hold"] = {
+            "until": hold["hold_until"],
+            "kind": hold["kind"],
+            "buckets": sorted({p["bucket"] for p in json.loads(hold["binding"])}),
+        }
     return result
 
 

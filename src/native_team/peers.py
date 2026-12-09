@@ -1,5 +1,6 @@
 """Flat project teams: peer context and per-task accountability, never provider seniority."""
 
+import ast
 import json
 from pathlib import Path
 import sys
@@ -7,9 +8,300 @@ import time
 import unicodedata
 
 from . import checkouts
-from .schema import available, has_availability
+from .schema import available, has_availability, has_sync_marks
 from .store import TeamError, checked, new_id
 from .availability import conserve_guidance, member_progress, read_availability
+
+STALE_SCOPE_SECONDS = 86400
+MAX_SINCE_LAST_ACK_LINES = 10
+
+
+def _one_line(text, limit=72):
+    first = (text or "").splitlines()[0].strip() if text else ""
+    return first[: limit - 1] + "…" if len(first) > limit else first
+
+
+def _team_event_floor(db, team_id):
+    floor = db.execute(
+        """SELECT MAX(ts) FROM (
+            SELECT MAX(updated) AS ts FROM peer_boards WHERE team_id=?
+            UNION ALL SELECT MAX(h.created) FROM peer_task_history h JOIN peer_tasks t ON t.id=h.task_id WHERE t.team_id=?
+            UNION ALL SELECT MAX(created) FROM peer_decisions WHERE team_id=?
+            UNION ALL SELECT MAX(v.updated) FROM peer_votes v JOIN peer_decisions d ON d.id=v.decision_id WHERE d.team_id=?
+            UNION ALL SELECT MAX(created) FROM peer_messages WHERE team_id=?
+        )""",
+        (team_id, team_id, team_id, team_id, team_id),
+    ).fetchone()[0]
+    if has_availability(db):
+        avail_floor = db.execute(
+            "SELECT MAX(a.updated) FROM member_availability a JOIN peer_members p ON p.member_id=a.member_id WHERE p.team_id=?",
+            (team_id,),
+        ).fetchone()[0]
+        if avail_floor is not None:
+            floor = avail_floor if floor is None else max(floor, avail_floor)
+    return floor
+
+
+def _after_latest_ack(db, team_id):
+    now = time.time()
+    mark = db.execute(
+        "SELECT MAX(d.acked_at) FROM peer_deliveries d JOIN peer_messages m ON m.id=d.message_id WHERE m.team_id=?",
+        (team_id,),
+    ).fetchone()[0]
+    if has_sync_marks(db):
+        sync_mark = db.execute(
+            "SELECT MAX(MAX(coalesce(synced_at, 0), coalesce(acked_at, 0))) FROM peer_sync_marks WHERE team_id=?",
+            (team_id,),
+        ).fetchone()[0]
+        if sync_mark:
+            mark = sync_mark if mark is None else max(mark, sync_mark)
+    return mark + 1e-6 if mark is not None and 0 <= mark - now < 0.02 else now
+
+
+def _parse_paths_literal(raw):
+    if (
+        not isinstance(raw, str)
+        or len(raw) > 4096
+        or not raw.startswith("[")
+        or not raw.endswith("]")
+        or "[" in raw[1:]
+    ):
+        return None
+    try:
+        parsed = ast.literal_eval(raw)
+    except Exception:  # noqa: BLE001
+        return None
+    return (
+        parsed
+        if isinstance(parsed, list) and all(isinstance(p, str) for p in parsed)
+        else None
+    )
+
+
+def _parse_member_body(body):
+    prefix, ws_tag, sc_tag, rs_tag = (
+        "Member ",
+        "; workstream=",
+        "; write scopes=",
+        ". Reason: ",
+    )
+    try:
+        if (
+            not isinstance(body, str)
+            or not body.startswith(prefix)
+            or ws_tag not in body
+            or sc_tag not in body
+        ):
+            return None
+        head, rest = body[len(prefix) :].split(ws_tag, 1)
+        if ": " not in head:
+            return None
+        alias, state = head.split(": ", 1)
+        lane_part, scope_rest = rest.rsplit(sc_tag, 1)
+        paths = (
+            _parse_paths_literal(scope_rest.split(rs_tag, 1)[0])
+            if rs_tag in scope_rest
+            else None
+        )
+        if paths is None and rest.count(sc_tag) > 1:
+            alt_lane, alt_scope_rest = rest.split(sc_tag, 1)
+            alt_paths = _parse_paths_literal(alt_scope_rest.split(rs_tag, 1)[0])
+            if alt_paths is not None:
+                lane_part, paths = alt_lane, alt_paths
+        return alias, state, lane_part, paths
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _format_member_change(db, team_id, row):
+    parsed = _parse_member_body(row["body"])
+    if parsed is None:
+        return _one_line(row["body"].split(" Existing native turns")[0], 96)
+    alias, cur_state, cur_lane, cur_paths = parsed
+    key_parts = row["request_key"].split(":")
+    target_id = key_parts[1] if len(key_parts) >= 3 else ""
+    rev = key_parts[-1]
+    prev_row = (
+        db.execute(
+            """SELECT body FROM peer_messages
+               WHERE team_id=? AND kind='membership' AND request_key LIKE ? AND seq<?
+               ORDER BY seq DESC LIMIT 1""",
+            (team_id, f"member:{target_id}:%", row["seq"]),
+        ).fetchone()
+        if target_id
+        else None
+    )
+    prev_parsed = _parse_member_body(prev_row["body"]) if prev_row else None
+    _, prev_state, prev_lane, prev_paths = (
+        prev_parsed if prev_parsed else (alias, "active", "", [])
+    )
+    parts = []
+    if cur_state != prev_state:
+        parts.append(f"state→{cur_state}")
+    if cur_paths is not None and prev_paths is not None and cur_paths != prev_paths:
+        preview = ", ".join(cur_paths[:2]) + (
+            f", +{len(cur_paths) - 2}" if len(cur_paths) > 2 else ""
+        )
+        parts.append(f"paths {len(prev_paths)}→{len(cur_paths)} ([{preview}])")
+    if cur_lane != prev_lane:
+        parts.append(f"lane='{_one_line(cur_lane, 36)}'")
+    if not parts:
+        parts.append(f"state={cur_state}")
+    return f"member {alias} r{rev}: {', '.join(parts)}"
+
+
+def _scope_unchanged_since(db, team, member_id, current_paths):
+    rows = db.execute(
+        """SELECT created, body FROM peer_messages
+           WHERE team_id=? AND kind='membership' AND request_key LIKE ?
+           ORDER BY seq DESC""",
+        (team["id"], f"member:{member_id}:%"),
+    ).fetchall()
+    marker = f"; write scopes={current_paths}."
+    since = None
+    for row in rows:
+        if marker in row["body"]:
+            since = row["created"]
+        else:
+            break
+    if since is not None:
+        return since
+    return rows[0]["created"] if rows else team["created"]
+
+
+def _since_last_ack(db, team, membership, roster):
+    from .quota_store import RECORDER
+
+    me = membership["member_id"]
+    mark_row = (
+        db.execute(
+            "SELECT acked_at FROM peer_sync_marks WHERE team_id=? AND member_id=?",
+            (team["id"], me),
+        ).fetchone()
+        if has_sync_marks(db)
+        else None
+    )
+    used_sync_mark = bool(mark_row and mark_row["acked_at"] is not None)
+    last_ack = mark_row["acked_at"] if used_sync_mark else None
+    if last_ack is None:
+        last_ack = db.execute(
+            """SELECT MAX(d.acked_at) FROM peer_deliveries d
+               JOIN peer_messages m ON m.id=d.message_id
+               WHERE m.team_id=? AND d.recipient=? AND d.acked_at IS NOT NULL""",
+            (team["id"], me),
+        ).fetchone()[0]
+    if last_ack is None:
+        if membership["acked_epoch"] <= 0:
+            return []
+        last_ack = team["created"]
+    events = []
+    for row in db.execute(
+        """SELECT b.updated, n.alias, b.revision, b.current
+           FROM peer_boards b JOIN members n ON n.id=b.member_id
+           WHERE b.team_id=? AND b.updated>? AND b.member_id!=?""",
+        (team["id"], last_ack, me),
+    ):
+        events.append(
+            (
+                row["updated"],
+                0,
+                f"board {row['alias']} r{row['revision']}: {_one_line(row['current'])}",
+            )
+        )
+    for row in db.execute(
+        """SELECT h.created, h.task_id, h.revision, h.kind, h.snapshot, n.alias
+           FROM peer_task_history h
+           JOIN peer_tasks t ON t.id=h.task_id
+           JOIN members n ON n.id=h.actor
+           WHERE t.team_id=? AND h.created>? AND h.actor!=?
+           ORDER BY h.created, h.revision""",
+        (team["id"], last_ack, me),
+    ):
+        try:
+            state = json.loads(row["snapshot"]).get("state", row["kind"])
+        except (ValueError, TypeError, AttributeError):
+            state = row["kind"]
+        events.append(
+            (
+                row["created"],
+                1,
+                f"task {row['task_id'][:8]} r{row['revision']} {row['kind']} ({state}) by {row['alias']}",
+            )
+        )
+    for row in db.execute(
+        """SELECT d.id, d.topic, d.state, d.revision, d.created, d.proposed_by,
+                  (SELECT MAX(v.updated) FROM peer_votes v
+                   WHERE v.decision_id=d.id AND v.member_id!=?) AS vote_at,
+                  (SELECT MAX(m.created) FROM peer_messages m
+                   WHERE m.team_id=d.team_id AND m.sender!=?
+                   AND m.request_key LIKE 'decision:'||d.id||':%') AS msg_at,
+                  (SELECT MAX(v2.updated) FROM peer_decisions d2
+                   JOIN peer_votes v2 ON v2.decision_id=d2.id
+                   WHERE d2.supersedes=d.id AND d2.state='agreed' AND v2.member_id!=?) AS superseded_at
+           FROM peer_decisions d
+           WHERE d.team_id=?""",
+        (me, me, me, team["id"]),
+    ):
+        other_created = row["created"] if row["proposed_by"] != me else None
+        candidates = [
+            x
+            for x in (other_created, row["vote_at"], row["msg_at"], row["superseded_at"])
+            if x is not None
+        ]
+        if candidates and max(candidates) > last_ack:
+            events.append(
+                (
+                    max(candidates),
+                    2,
+                    f"decision {row['id'][:8]} {row['state']} r{row['revision']}: {_one_line(row['topic'])}",
+                )
+            )
+    member_query = (
+        """SELECT seq, request_key, created, body FROM peer_messages
+           WHERE team_id=? AND kind='membership' AND request_key LIKE 'member:%'
+           AND sender!=? AND created>?
+           ORDER BY seq"""
+        if used_sync_mark
+        else """SELECT seq, request_key, created, body FROM peer_messages
+                WHERE team_id=? AND kind='membership' AND request_key LIKE 'member:%'
+                AND sender!=? AND (created>? OR seq>?)
+                ORDER BY seq"""
+    )
+    member_args = (
+        (team["id"], me, last_ack)
+        if used_sync_mark
+        else (team["id"], me, last_ack, membership["acked_seq"])
+    )
+    for row in db.execute(member_query, member_args):
+        try:
+            line = _format_member_change(db, team["id"], row)
+        except Exception:  # noqa: BLE001
+            line = _one_line(row["body"], 96)
+        events.append((row["created"], 3, line))
+    for member in roster:
+        if member["member_id"] == me:
+            continue
+        avail = member.get("availability") or {}
+        updated = avail.get("updated")
+        if (
+            avail.get("recorded_by") != RECORDER
+            and updated is not None
+            and updated > last_ack
+        ):
+            events.append(
+                (
+                    updated,
+                    4,
+                    f"availability {member['alias']}: {avail.get('status', 'unknown')}/{avail.get('posture', 'unknown')}",
+                )
+            )
+    events.sort(key=lambda item: (item[0], item[1]))
+    lines = [item[2] for item in events]
+    if len(lines) > MAX_SINCE_LAST_ACK_LINES:
+        kept = MAX_SINCE_LAST_ACK_LINES - 1
+        omitted = len(lines) - kept
+        lines = [f"... (+{omitted} earlier changes since last ack)", *lines[-kept:]]
+    return lines
 
 
 def overlaps(first, second):
@@ -251,7 +543,7 @@ class PeerStore:
             raise TeamError(
                 "Unread team message limit reached; catch up active peers before adding more"
             )
-        identity, stamp = new_id(), time.time()
+        identity, stamp = new_id(), _after_latest_ack(db, team_id)
         db.execute(
             "INSERT INTO peer_messages(id,team_id,sender,kind,body,request_key,created) VALUES(?,?,?,?,?,?,?)",
             (identity, team_id, actor, kind, body, request_key, stamp),
@@ -624,9 +916,10 @@ class PeerStore:
                 raise TeamError(
                     "Stale board revision; each peer writes only its own section"
                 )
+            board_stamp = _after_latest_ack(db, team_id)
             db.execute(
                 "INSERT INTO peer_boards(team_id,member_id,revision,current,next_step,blockers,handoffs,updated) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(team_id,member_id) DO UPDATE SET revision=excluded.revision,current=excluded.current,next_step=excluded.next_step,blockers=excluded.blockers,handoffs=excluded.handoffs,updated=excluded.updated",
-                (team_id, actor, revision + 1, *values, time.time()),
+                (team_id, actor, revision + 1, *values, board_stamp),
             )
             return dict(
                 db.execute(
@@ -651,6 +944,9 @@ class PeerStore:
                 )
             ]
             stamp = time.time()
+            floor = _team_event_floor(db, team_id)
+            if floor is not None and 0 <= floor - stamp < 0.02:
+                stamp = floor
             for row in messages:
                 db.execute(
                     "UPDATE peer_deliveries SET received_at=coalesce(received_at,?),state=CASE WHEN state='pending' THEN 'suppressed' ELSE state END WHERE message_id=? AND recipient=?",
@@ -669,17 +965,49 @@ class PeerStore:
                     (team_id,),
                 )
             ]
+            from .peer_tasks import latest_unverified
+
+            open_task_owners = {
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT owner FROM peer_tasks WHERE team_id=? AND state NOT IN ('accepted','cancelled')",
+                    (team_id,),
+                )
+            }
+            stale_hints = []
             for member in roster:
+                parsed_paths = json.loads(member["paths"])
                 member.update(
                     checkouts.member_view(
                         db,
                         team["project"],
                         member["member_id"],
-                        json.loads(member["paths"]),
+                        parsed_paths,
                         team_id=team["id"],
                     )
                 )
                 member.update(member_progress(db, team_id, member["member_id"]))
+                if (
+                    team["state"] == "active"
+                    and member["state"] == "active"
+                    and parsed_paths
+                    and member["member_id"] not in open_task_owners
+                ):
+                    unchanged_since = _scope_unchanged_since(
+                        db, team, member["member_id"], parsed_paths
+                    )
+                    age_seconds = max(0.0, stamp - unchanged_since)
+                    if age_seconds > STALE_SCOPE_SECONDS:
+                        member["stale_scope"] = True
+                        stale_hints.append(
+                            {
+                                "alias": member["alias"],
+                                "paths": parsed_paths[:3],
+                                "path_count": len(parsed_paths),
+                                "age_seconds": round(age_seconds, 1),
+                                "hint": "Member paths unchanged for >24h with 0 open tasks; release to [] if idle.",
+                            }
+                        )
             tasks = [
                 dict(r)
                 for r in db.execute(
@@ -687,6 +1015,19 @@ class PeerStore:
                     (team_id,),
                 )
             ]
+            for task in tasks:
+                if task["state"] == "review":
+                    unverified = latest_unverified(db, task["id"])
+                    if unverified is not None:
+                        task["unverified"] = unverified
+            digest = _since_last_ack(db, team, membership, roster)
+            if has_sync_marks(db):
+                db.execute(
+                    """INSERT INTO peer_sync_marks(team_id,member_id,synced_at,acked_at)
+                       VALUES(?,?,?,NULL) ON CONFLICT(team_id,member_id) DO UPDATE SET
+                       synced_at=excluded.synced_at""",
+                    (team_id, actor, stamp),
+                )
             action = (
                 "review_required"
                 if any(t["reviewer"] == actor and t["state"] == "review" for t in tasks)
@@ -740,6 +1081,8 @@ class PeerStore:
                 "sync_required": membership["acked_epoch"] != team["epoch"],
                 "action": action,
                 **guidance,
+                **({"since_last_ack": digest} if digest else {}),
+                **({"stale_scope": stale_hints} if stale_hints else {}),
             }
 
     def acknowledge(self, actor, team_id, epoch, through_seq):
@@ -776,10 +1119,21 @@ class PeerStore:
                 "UPDATE peer_members SET acked_epoch=?,acked_seq=? WHERE team_id=? AND member_id=?",
                 (acknowledged_epoch, through_seq, team_id, actor),
             )
+            ack_stamp = time.time()
+            floor = _team_event_floor(db, team_id)
+            if floor is not None and 0 <= floor - ack_stamp < 0.02:
+                ack_stamp = floor + 1e-6
             db.execute(
                 "UPDATE peer_deliveries SET acked_at=coalesce(acked_at,?) WHERE recipient=? AND message_id IN (SELECT id FROM peer_messages WHERE team_id=? AND seq<=?)",
-                (time.time(), actor, team_id, through_seq),
+                (ack_stamp, actor, team_id, through_seq),
             )
+            if has_sync_marks(db):
+                db.execute(
+                    """INSERT INTO peer_sync_marks(team_id,member_id,synced_at,acked_at)
+                       VALUES(?,?,?,?) ON CONFLICT(team_id,member_id) DO UPDATE SET
+                       acked_at=coalesce(peer_sync_marks.synced_at, excluded.acked_at)""",
+                    (team_id, actor, ack_stamp, ack_stamp),
+                )
             return {
                 "epoch": acknowledged_epoch,
                 "through_seq": through_seq,

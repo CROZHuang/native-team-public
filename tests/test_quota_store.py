@@ -2,10 +2,17 @@ import re
 import time
 from contextlib import closing
 
-from native_team.availability import Availability
+from native_team.availability import Availability, read_availability
 from native_team.outbox import Outbox
 from native_team.peer_tasks import PeerTasks
-from native_team.quota_store import QuotaStore, native_member_view
+from native_team.quota_store import (
+    FRESH_SECONDS,
+    HOLD_GRACE_SECONDS,
+    QuotaStore,
+    native_member_view,
+)
+from native_team.recovery import RESET_GRACE
+from native_team.schema import VERSION, migrate
 from native_team.store import TeamError
 from native_team.waiting import pending
 from test_peers import PeerFixture
@@ -1009,3 +1016,277 @@ class ExpiredPauseTests(QuotaFixture):
         self.assertIn("读数", code2.splitlines()[0])
         agy1 = self.block(text, "agy1")
         self.assertRegex(agy1, r"gemini-five-hour: 60%（读数 [12] 分钟前，来自 agy2）")
+
+
+class QuotaHoldTests(QuotaFixture):
+    """W1/W1b, decision 03aedfd8: a bounded hold the waits read; notices only on change."""
+
+    H = 3600
+    T = 10_000
+
+    def reading(self, now, five, weekly, *, five_reset, weekly_reset, model="Gemini 4 Neon"):
+        self.ingest(
+            "agy2",
+            None,
+            now=now,
+            model=model,
+            windows=[
+                {"bucket": "gemini-5h", "remaining": five, "resets_at": five_reset},
+                {"bucket": "gemini-weekly", "remaining": weekly, "resets_at": weekly_reset},
+            ],
+        )
+
+    def reconcile(self, now):
+        return self.quota.reconcile(now=now, threshold=7, critical=1)
+
+    def shown(self, now, alias="agy2"):
+        with closing(self.store.connect()) as db:
+            return read_availability(db, self.members[alias], now=now).get("quota_hold")
+
+    def posture(self):
+        with closing(self.store.connect()) as db:
+            return db.execute(
+                "SELECT posture FROM native_quota_policy WHERE member_id=?",
+                (self.members["agy2"],),
+            ).fetchone()["posture"]
+
+    def test_the_grace_matches_recovery(self):
+        self.assertEqual(HOLD_GRACE_SECONDS, RESET_GRACE)
+
+    def test_a_critical_weekly_window_holds_past_aging_and_the_five_hour_rollover(self):
+        # agy's 2048 counterexample: weekly 1% (reset in 15 h), 5h 93% (reset in 4 h).
+        T, H = self.T, self.H
+        self.reading(T, 93, 1, five_reset=T + 4 * H, weekly_reset=T + 15 * H)
+        self.reconcile(T)
+        until = T + 15 * H + HOLD_GRACE_SECONDS
+        self.assertEqual(
+            self.shown(T),
+            {"until": until, "kind": "critical", "buckets": ["gemini-weekly"]},
+        )
+        self.reconcile(T + FRESH_SECONDS + 60)  # the reading ages
+        self.assertEqual(self.shown(T + FRESH_SECONDS + 60)["until"], until)
+        rollover = T + 4 * H + 60  # the 5h window resets while every lane sleeps
+        self.reconcile(rollover)
+        self.assertEqual(self.posture(), "unknown")
+        self.assertEqual(self.shown(rollover)["until"], until)
+        self.reconcile(until + 1)
+        self.assertIsNone(self.shown(until + 1))
+        with closing(self.store.connect()) as db:
+            row = db.execute(
+                "SELECT hold_until,kind,binding FROM native_quota_holds WHERE member_id=?",
+                (self.members["agy2"],),
+            ).fetchone()
+        self.assertEqual(tuple(row), (None, None, "[]"))
+
+    def test_a_newer_reading_moves_or_ends_the_hold(self):
+        T, H = self.T, self.H
+        self.reading(T, 93, 1, five_reset=T + 4 * H, weekly_reset=T + 15 * H)
+        self.reconcile(T)
+        # Still critical, and the provider moved the reset earlier: the hold follows it.
+        self.reading(T + 600, 90, 1, five_reset=T + 4 * H, weekly_reset=T + 10 * H)
+        self.reconcile(T + 600)
+        self.assertEqual(self.shown(T + 600)["until"], T + 10 * H + HOLD_GRACE_SECONDS)
+        # A newer reading above the critical line ends it at once.
+        self.reading(T + 900, 90, 40, five_reset=T + 4 * H, weekly_reset=T + 10 * H)
+        self.reconcile(T + 900)
+        self.assertIsNone(self.shown(T + 900))
+
+    def test_a_model_switch_ends_a_critical_hold_on_third_party_buckets(self):
+        T, H = self.T, self.H
+        windows = [
+            {"bucket": "gemini-5h", "remaining": 90, "resets_at": T + 4 * H},
+            {"bucket": "3p-weekly", "remaining": 1, "resets_at": T + 15 * H},
+        ]
+        self.ingest("agy2", None, now=T, model="gpt-test", windows=windows)
+        self.reconcile(T)
+        self.assertEqual(self.shown(T)["buckets"], ["3p-weekly"])
+        self.ingest("agy2", None, now=T + 600, model="Gemini 4 Neon", windows=windows)
+        self.reconcile(T + 600)
+        self.assertIsNone(self.shown(T + 600))
+
+    def test_a_sleeping_sibling_is_held_and_released_by_the_accounts_freshest_reading(self):
+        # agy's review probe: agy1 sleeps on the same account; only agy2 keeps reporting.
+        T, H = self.T, self.H
+        self.ingest("agy1", None, now=T - 1000, windows=[
+            {"bucket": "gemini-5h", "remaining": 90, "resets_at": T + 4 * H},
+            {"bucket": "gemini-weekly", "remaining": 30, "resets_at": T + 15 * H},
+        ])
+        self.reading(T, 93, 1, five_reset=T + 4 * H, weekly_reset=T + 15 * H)
+        self.reconcile(T)
+        until = T + 15 * H + HOLD_GRACE_SECONDS
+        self.assertEqual(self.shown(T, "agy1")["until"], until)
+        self.assertEqual(self.shown(T)["until"], until)
+        self.reconcile(T + FRESH_SECONDS + 60)  # nobody reports: both stay held
+        self.assertEqual(self.shown(T + FRESH_SECONDS + 60, "agy1")["until"], until)
+        # An early refill, far above the warning line, reported only by agy2.
+        self.reading(T + 900, 93, 80, five_reset=T + 4 * H, weekly_reset=T + 160 * H)
+        self.reconcile(T + 900)
+        self.assertIsNone(self.shown(T + 900))
+        self.assertIsNone(self.shown(T + 900, "agy1"))
+
+    def test_the_newest_fresh_reading_of_a_window_decides(self):
+        T, H = self.T, self.H
+
+        def weekly(alias, now, remaining):
+            self.ingest(alias, None, now=now, windows=[
+                {"bucket": "gemini-weekly", "remaining": remaining, "resets_at": T + 15 * H}
+            ])
+
+        weekly("agy1", T, 1)
+        weekly("agy2", T + 60, 80)  # both fresh; the later one says the account is fine
+        self.reconcile(T + 61)
+        self.assertIsNone(self.shown(T + 61, "agy1"))
+        self.assertIsNone(self.shown(T + 61))
+        weekly("agy1", T + 120, 1)  # and now the later one is critical
+        self.reconcile(T + 121)
+        self.assertIsNotNone(self.shown(T + 121, "agy1"))
+        self.assertIsNotNone(self.shown(T + 121))
+
+    def test_a_siblings_other_model_window_does_not_hold_this_member(self):
+        T, H = self.T, self.H
+        self.ingest("agy1", None, now=T, windows=[
+            {"bucket": "gemini-5h", "remaining": 90, "resets_at": T + 4 * H}
+        ])
+        self.ingest("agy2", None, now=T, model="gpt-test", windows=[
+            {"bucket": "3p-weekly", "remaining": 1, "resets_at": T + 15 * H}
+        ])
+        self.reconcile(T)
+        self.assertEqual(self.shown(T)["buckets"], ["3p-weekly"])  # agy2 is on that model
+        self.assertIsNone(self.shown(T, "agy1"))  # agy1 is on Gemini
+
+    def test_another_accounts_reading_neither_holds_nor_releases(self):
+        T, H = self.T, self.H
+        windows = [{"bucket": "gemini-weekly", "remaining": 1, "resets_at": T + 15 * H}]
+        self.ingest("agy1", None, now=T - 1000, account="b", windows=[
+            {"bucket": "gemini-weekly", "remaining": 30, "resets_at": T + 15 * H}
+        ])
+        self.ingest("agy2", None, now=T, windows=windows)
+        self.reconcile(T)
+        self.assertIsNone(self.shown(T, "agy1"))  # agy2's account is not agy1's
+        self.assertIsNotNone(self.shown(T))
+        self.ingest("agy1", None, now=T + 600, account="b", windows=[
+            {"bucket": "gemini-weekly", "remaining": 80, "resets_at": T + 15 * H}
+        ])
+        self.reconcile(T + 600)
+        self.assertIsNotNone(self.shown(T + 600))  # and agy1's refill is not agy2's
+
+    def test_codex_holds_are_shown_and_survive_aging(self):
+        T, H = self.T, self.H
+        self.ingest("code2", 1, now=T, reset=T + 15 * H, ordinary=True)
+        self.reconcile(T)
+        until = T + 15 * H + HOLD_GRACE_SECONDS
+        expected = {"until": until, "kind": "critical", "buckets": ["codex/primary"]}
+        self.assertEqual(self.shown(T, "code2"), expected)
+        self.reconcile(T + FRESH_SECONDS + 60)
+        self.assertEqual(self.shown(T + FRESH_SECONDS + 60, "code2"), expected)
+        self.ingest("code2", 0, now=T + 900, reset=T + 15 * H, ordinary=False)
+        self.reconcile(T + 900)
+        self.assertEqual(self.shown(T + 900, "code2"), {**expected, "kind": "cooldown"})
+
+    def test_an_unknown_or_implausible_reset_never_holds(self):
+        self.ingest(
+            "agy2", None, now=self.T, windows=[{"bucket": "gemini-weekly", "remaining": 1}]
+        )
+        self.reconcile(self.T)
+        self.assertIsNone(self.shown(self.T))
+        for five in (1, 0):  # critical, then exhausted, with a reset 30 days away
+            with self.subTest(five=five):
+                now = self.T + 600 * (2 - five)
+                self.reading(now, five, 50, five_reset=now + 30 * 86400, weekly_reset=now + 3600)
+                self.reconcile(now)
+                self.assertIsNone(self.shown(now))
+
+    def test_an_exhausted_window_holds_until_its_known_reset_plus_grace(self):
+        T, H = self.T, self.H
+        self.reading(T, 0, 50, five_reset=T + 2 * H, weekly_reset=T + 100 * H)
+        self.reconcile(T)
+        until = T + 2 * H + HOLD_GRACE_SECONDS
+        self.assertEqual(
+            self.shown(T), {"until": until, "kind": "cooldown", "buckets": ["gemini-5h"]}
+        )
+        self.assertTrue(Availability(self.store).get(self.members["agy2"])["held"])
+        self.reconcile(until + 1)  # still cooldown (no refresh yet), but the hold is over
+        self.assertEqual(self.posture(), "cooldown")
+        self.assertIsNone(self.shown(until + 1))
+
+    def test_conserve_after_an_unknown_spell_in_the_same_window_is_announced_once(self):
+        # Live 12-08: claude-system got "→ conserve" six times in 16 h on one weekly window.
+        T, H = self.T, self.H
+        self.reading(T, 80, 5, five_reset=T + 2 * H, weekly_reset=T + 50 * H)
+        self.reconcile(T)
+        rollover = T + 2 * H + 60
+        self.reconcile(rollover)
+        self.assertEqual(self.posture(), "unknown")
+        self.reading(rollover + 60, 100, 5, five_reset=rollover + 5 * H, weekly_reset=T + 50 * H)
+        self.reconcile(rollover + 60)
+        self.assertEqual(self.posture(), "conserve")
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_real_recovery_makes_the_next_drop_news_again(self):
+        # agy's review: conserve -> normal -> conserve inside the old window is two notices.
+        T, H = self.T, self.H
+        self.reading(T, 80, 5, five_reset=T + 2 * H, weekly_reset=T + 50 * H)
+        self.reconcile(T)
+        self.reading(T + 600, 80, 60, five_reset=T + 2 * H, weekly_reset=T + 50 * H)
+        self.reconcile(T + 600)
+        self.assertEqual(self.posture(), "normal")
+        self.reading(T + 1200, 80, 5, five_reset=T + 2 * H, weekly_reset=T + 50 * H)
+        self.reconcile(T + 1200)
+        self.assertEqual(self.posture(), "conserve")
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_a_new_reset_window_is_announced_again(self):
+        T, H = self.T, self.H
+        self.reading(T, 80, 5, five_reset=T + 2 * H, weekly_reset=T + 3 * H)
+        self.reconcile(T)
+        after = T + 3 * H + 60  # the window that made it conserve has reset
+        self.reconcile(after)
+        self.assertEqual(self.posture(), "unknown")
+        self.reading(after + 60, 80, 5, five_reset=after + 5 * H, weekly_reset=after + 170 * H)
+        self.reconcile(after + 60)
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_a_release_is_still_announced(self):
+        T, H = self.T, self.H
+        self.reading(T, 0, 50, five_reset=T + 2 * H, weekly_reset=T + 100 * H)
+        self.reconcile(T)
+        later = T + 2 * H + 120
+        self.reading(later, 100, 50, five_reset=later + 5 * H, weekly_reset=T + 100 * H)
+        self.reconcile(later)
+        bodies = [n["body"] for n in self.notices()]
+        self.assertEqual(len(bodies), 2)
+        self.assertIn("→ cooldown", bodies[0])
+        self.assertIn("→ normal", bodies[1])
+
+    def test_without_the_table_everything_behaves_as_before_and_migrate_adds_it(self):
+        with closing(self.store.connect()) as db:
+            db.execute("DROP TABLE native_quota_holds")
+        T, H = self.T, self.H
+        self.reading(T, 80, 1, five_reset=T + 2 * H, weekly_reset=T + 50 * H)
+        self.reconcile(T)
+        self.assertIsNone(self.shown(T))  # no automatic hold
+        rollover = T + 2 * H + 60
+        self.reconcile(rollover)
+        self.reading(rollover + 60, 100, 1, five_reset=rollover + 5 * H, weekly_reset=T + 50 * H)
+        self.reconcile(rollover + 60)
+        self.assertEqual(len(self.notices()), 2)  # the old repeat, unchanged
+        self.assertIsNotNone(migrate(self.store))  # a verified backup precedes the DDL
+        with closing(self.store.connect()) as db:
+            self.assertIsNotNone(
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_quota_holds'"
+                ).fetchone()
+            )
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], VERSION)
+        self.assertIsNone(migrate(self.store))  # idempotent
+
+    def test_migrate_adds_the_sync_marks_table_to_an_older_ledger(self):
+        # The peer_sync digest (task 3d858975) reads it; the DDL lives with the rest here.
+        with closing(self.store.connect()) as db:
+            db.execute("DROP TABLE peer_sync_marks")
+        self.assertIsNotNone(migrate(self.store))
+        with closing(self.store.connect()) as db:
+            columns = [r["name"] for r in db.execute("PRAGMA table_info(peer_sync_marks)")]
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], VERSION)
+        self.assertEqual(columns, ["team_id", "member_id", "synced_at", "acked_at"])
+        self.assertIsNone(migrate(self.store))

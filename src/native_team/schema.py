@@ -37,6 +37,21 @@ NATIVE_QUOTA_TABLES = [
         blocking_windows TEXT NOT NULL DEFAULT '[]'
     )""",
 ]
+# A quota hold the monitor derives (W1) and the posture it last announced (W1b).
+# Waits only read it; a missing table means no automatic hold and the old notices.
+QUOTA_HOLDS_TABLE = """CREATE TABLE native_quota_holds (
+    member_id TEXT PRIMARY KEY REFERENCES members(id), hold_until REAL, kind TEXT,
+    binding TEXT NOT NULL DEFAULT '[]', evidence_at REAL, notified_posture TEXT,
+    notified_reset REAL, updated REAL NOT NULL
+)"""
+# Per team member: when it last read the team (peer_sync), and the read its latest
+# acknowledgement covered. The since_last_ack digest lists changes after `acked_at`;
+# without the table it falls back to delivery timestamps.
+SYNC_MARKS_TABLE = """CREATE TABLE peer_sync_marks (
+    team_id TEXT NOT NULL REFERENCES peer_teams(id),
+    member_id TEXT NOT NULL REFERENCES members(id),
+    synced_at REAL, acked_at REAL, PRIMARY KEY(team_id, member_id)
+)"""
 RECOVERY_TABLE = """CREATE TABLE native_quota_recovery (
     member_id TEXT PRIMARY KEY REFERENCES members(id), incident TEXT NOT NULL,
     due_at REAL, target TEXT, offered_at REAL, received_at REAL, confirmed_at REAL,
@@ -165,6 +180,24 @@ def has_recovery(db):
     )
 
 
+def has_quota_holds(db):
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_quota_holds'"
+        ).fetchone()
+        is not None
+    )
+
+
+def has_sync_marks(db):
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_sync_marks'"
+        ).fetchone()
+        is not None
+    )
+
+
 def has_task_changes(db):
     return (
         db.execute(
@@ -220,6 +253,8 @@ def migrate(store):
             and has_quota(db)
             and has_native_quota(db)
             and has_recovery(db)
+            and has_quota_holds(db)
+            and has_sync_marks(db)
             and has_task_changes(db)
             and has_checkouts(db)
             and db.execute(
@@ -243,6 +278,10 @@ def migrate(store):
                 db.execute(statement)
         if not has_recovery(db):
             db.execute(RECOVERY_TABLE)
+        if not has_quota_holds(db):
+            db.execute(QUOTA_HOLDS_TABLE)
+        if not has_sync_marks(db):
+            db.execute(SYNC_MARKS_TABLE)
         if not has_checkouts(db):
             db.execute("""CREATE TABLE IF NOT EXISTS member_checkouts(member_id TEXT PRIMARY KEY REFERENCES members(id),
                 checkout TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', updated REAL NOT NULL)""")

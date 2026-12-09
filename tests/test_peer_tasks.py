@@ -626,3 +626,104 @@ class PeerTaskTests(PeerFixture):
                 "bad-replacement",
                 first["id"],
             )
+
+    def test_unverified_items_validate_round_trip_show_in_review_sync_and_stay_optional(
+        self,
+    ):
+        from native_team import peer_tools
+
+        # 1. Omitting unverified changes nothing on report, get, or sync.
+        plain_task = self.create("plain-report")
+        plain_report = self.report()
+        self.assertNotIn("unverified", plain_report)
+        self.assertNotIn(
+            "unverified", self.tasks.get(self.members["agy2"], plain_task["id"])["task"]
+        )
+        plain_sync_tasks = {
+            t["id"]: t
+            for t in self.peers.sync(self.members["agy2"], self.team["id"])["tasks"]
+        }
+        self.assertNotIn("unverified", plain_sync_tasks[plain_task["id"]])
+
+        # 2. Invalid types and sizes are rejected without advancing revision/state.
+        checked_task = self.create("checked-report", owner="code3", reviewer="agy2")
+        self.sync("code3")
+        claimed = self.tasks.take(self.members["code3"], self.team["id"])
+        for invalid in (
+            "not-a-list",
+            123,
+            {"item": "bad"},
+            [f"edge-{i}" for i in range(17)],
+            [""],
+            ["   "],
+            [42],
+            ["x" * 241],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(TeamError):
+                self.tasks.report(
+                    self.members["code3"],
+                    checked_task["id"],
+                    claimed["revision"],
+                    "Done",
+                    "Unit suite",
+                    unverified=invalid,
+                )
+
+        # 3. Round-trips through MCP peer_tools wrapper (both with unverified and omitted).
+        registered = {}
+
+        class DummyMCP:
+            def tool(self):
+                def wrap(fn):
+                    registered[fn.__name__] = fn
+                    return fn
+
+                return wrap
+
+        current_actor = [self.members["code3"]]
+        peer_tools.register(DummyMCP(), self.peers, lambda: current_actor[0])
+
+        items = ["Windows real tray popup", "macOS Intel wheel cold install"]
+        submitted = registered["peer_task_report"](
+            checked_task["id"],
+            claimed["revision"],
+            "Implemented digest",
+            "Ran unit suite",
+            unverified=items,
+        )
+        self.assertEqual(submitted["unverified"], items)
+        fetched = self.tasks.get(self.members["agy2"], checked_task["id"])["task"]
+        self.assertEqual(fetched["unverified"], items)
+        review_sync = {
+            t["id"]: t
+            for t in self.peers.sync(self.members["agy2"], self.team["id"])["tasks"]
+        }
+        self.assertEqual(review_sync[checked_task["id"]]["unverified"], items)
+
+        # 4. Older MCP caller omitting unverified on a subsequent revision clears stale items.
+        self.sync("agy2")
+        self.tasks.review(
+            self.members["agy2"],
+            checked_task["id"],
+            submitted["revision"],
+            "revise",
+            "Verify remaining edges",
+        )
+        self.sync("code3")
+        reclaimed = self.tasks.take(self.members["code3"], self.team["id"])
+        resubmitted = registered["peer_task_report"](
+            checked_task["id"],
+            reclaimed["revision"],
+            "Verified edges",
+            "All checks green",
+        )
+        self.assertNotIn("unverified", resubmitted)
+        self.assertNotIn(
+            "unverified",
+            self.tasks.get(self.members["agy2"], checked_task["id"])["task"],
+        )
+        resynced = {
+            t["id"]: t
+            for t in self.peers.sync(self.members["agy2"], self.team["id"])["tasks"]
+        }
+        self.assertNotIn("unverified", resynced[checked_task["id"]])

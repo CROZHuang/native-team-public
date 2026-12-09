@@ -74,6 +74,13 @@ tracks account-level limits across enrolled teammates and standalone interactive
   - **5-hour windows (`7% / 1%`)**: Short burst windows never freeze cross-team weekly
     dispatch; they trigger `conserve` at `7%` and a short checkpoint `cooldown` at `1%`
     until the 5-hour reset.
+- **Quota holds in waits**: After `native-team migrate`, the monitor records one bounded
+  hold per member. An exhausted window, or one at or below `critical_percent`, holds the
+  member's `--mode actionable` wait until that window's reset plus 90 seconds. Pending work
+  is reported when the hold ends, so a member that has run out is not woken into a turn it
+  cannot finish. A newer reading above the line, or a model switch that leaves the window
+  inapplicable, ends the hold early. A window with an unknown reset never holds. `conserve`
+  and `cooldown` notices are sent once per window, not again after each gap in readings.
 - **Dynamic reset tracking and hooks**: Window-bound holds, recovery schedules, and
   Codex wake guards track shifting provider `resets_at` timestamps in both directions
   and defer wakes until post-reset verification succeeds. Optional read-only CLI hooks
@@ -125,7 +132,7 @@ Configure each participating client's native MCP settings to launch the installe
 
 In each chosen conversation, call `team_join` with an alias and the same absolute project directory. Codex uses its own thread UUID. Claude binds its own session UUID to an approved lane such as `claude-art`; the dedicated project-pinned lane requires separate local setup. Credentials and approvals stay with the native client.
 
-Once the sessions have joined, one peer calls `peer_team` with the participating aliases. Peers use `team_state`, `peer_sync` and `peer_ack` to receive shared context. They can send a `peer_message`, assign a task with `peer_task_create`, and record the review separately from receipt. An idle agy or Claude session can arm its own read-only `native-team wait --project … --alias … --mode actionable`. Work arriving while a client is closed remains available when it reconnects.
+Once the sessions have joined, one peer calls `peer_team` with the participating aliases. Peers use `team_state`, `peer_sync` and `peer_ack` to receive shared context. They can send a `peer_message`, assign a task with `peer_task_create`, and record the review separately from receipt. `peer_sync` also returns `since_last_ack`: up to ten one-line changes by other peers (boards, task transitions, decisions, member changes) since the snapshot the member last acknowledged. A `stale_scope` hint names members whose declared paths have not changed for 24 hours while they own no open task. `peer_task_report` accepts an optional `unverified` list of up to 16 short items, which the reviewer sees with the task. An idle agy or Claude session can arm its own read-only `native-team wait --project … --alias … --mode actionable`. Work arriving while a client is closed remains available when it reconnects.
 
 All participating clients must reach the same local state directory. The default is `.local/state/native-team` in the user's home. Put `--state PATH` before the subcommand to use a different private directory. On Windows choose an NTFS location with account-appropriate access controls.
 

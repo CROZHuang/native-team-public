@@ -146,6 +146,7 @@ def register(mcp, peers, actor):
         evidence: str,
         blocked: bool = False,
         changes: dict | None = None,
+        unverified: list[str] | None = None,
     ) -> dict:
         """Current executor preserves evidence for independent review. A matching late result is allowed while inactive."""
         who = current()
@@ -159,6 +160,7 @@ def register(mcp, peers, actor):
                 evidence,
                 blocked=blocked,
                 changes=changes,
+                unverified=unverified,
             ),
         )
 

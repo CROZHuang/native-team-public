@@ -24,9 +24,10 @@ from .recovery import RECEIPT_GRACE, process_instance, read_recovery, recovery_s
 
 def pending(path, project, alias, mode="all"):
     state = pending_state(path, project, alias, mode)
-    return (
-        [] if mode != "recovery" and state["availability"]["held"] else state["reasons"]
-    )
+    availability = state["availability"]
+    # Nothing wakes a member that is explicitly held or inside its quota hold (W1).
+    quiet = availability["held"] or bool(availability.get("quota_hold"))
+    return [] if mode != "recovery" and quiet else state["reasons"]
 
 
 def pending_state(path, project, alias, mode):
@@ -176,6 +177,11 @@ def _pending(path, project, alias, mode):
                 ).fetchone()
                 if not receipt:
                     defer_until = recovery["offered_at"] + RECEIPT_GRACE
+        hold = availability.get("quota_hold")
+        if hold:
+            # W1: exhausted, or at/below the critical line, until a known reset. Waking
+            # now would spend the last of the quota; the deadline moves past the reset.
+            defer_until = max(defer_until or 0, hold["until"])
         return {
             "provider": provider,
             "reasons": sorted(set(reasons)),

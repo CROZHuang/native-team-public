@@ -845,3 +845,500 @@ class FlatTeamTests(PeerFixture):
                 "outside",
                 ["outsider"],
             )
+
+    def test_since_last_ack_digest_covers_board_task_decision_member_and_bounds_lines(
+        self,
+    ):
+        import time
+        from native_team.availability import Availability
+        from native_team.peer_decisions import PeerDecisions
+        from native_team.peer_tasks import PeerTasks
+
+        tasks = PeerTasks(self.peers)
+        decisions = PeerDecisions(self.peers)
+        availability = Availability(self.store)
+        for alias in self.members:
+            self.sync(alias)
+
+        baseline = self.peers.sync(self.members["code2"], self.team["id"])
+        self.assertEqual(
+            set(baseline.keys()),
+            {
+                "team",
+                "decisions",
+                "members",
+                "board",
+                "tasks",
+                "messages",
+                "cursor",
+                "more",
+                "sync_required",
+                "action",
+            },
+        )
+        self.assertNotIn("since_last_ack", baseline)
+
+        self.peers.board(
+            self.members["agy1"],
+            self.team["id"],
+            0,
+            "Audit digest\nsecond line ignored",
+            "Share summary",
+        )
+        self.peers.update_member(
+            self.members["agy2"],
+            self.team["id"],
+            "agy2",
+            1,
+            lane="Review lane",
+            paths=["docs"],
+        )
+        self.sync("agy1")
+        created = tasks.create(
+            self.members["agy1"],
+            self.team["id"],
+            "code3",
+            "agy2",
+            "Scoped work",
+            "Tests pass",
+            "digest-task",
+        )
+        self.sync("code3")
+        tasks.take(self.members["code3"], self.team["id"])
+        self.sync("agy1")
+        prop = decisions.propose(
+            self.members["agy1"],
+            self.team["id"],
+            "Digest contract",
+            "Keep existing sync keys intact",
+            ["agy1", "code3"],
+            "digest-decision",
+        )
+        decisions.respond(
+            self.members["agy1"], prop["id"], 1, "agree", "Matches boundary"
+        )
+        self.sync("code3")
+        decisions.respond(
+            self.members["code3"], prop["id"], 2, "agree", "Verified"
+        )
+        availability.set(
+            self.members["code4"],
+            0,
+            "cooldown",
+            "Short break",
+            resume_after=time.time() + 600,
+        )
+
+        synced = self.peers.sync(self.members["code2"], self.team["id"])
+        digest = synced["since_last_ack"]
+        self.assertTrue(any("board agy1 r1: Audit digest" in line for line in digest))
+        self.assertTrue(
+            any(f"task {created['id'][:8]}" in line and "claimed" in line for line in digest)
+        )
+        self.assertTrue(
+            any(
+                f"decision {prop['id'][:8]} agreed" in line and "Digest contract" in line
+                for line in digest
+            )
+        )
+        self.assertTrue(
+            any(
+                "member agy2 r2: paths 0→1 ([docs]), lane='Review lane'" in line
+                for line in digest
+            )
+        )
+        self.assertTrue(
+            any("availability code4: cooldown/cooldown" in line for line in digest)
+        )
+
+        # Acknowledge all pending deliveries for code2; subsequent sync has no new changes.
+        while True:
+            page = self.peers.sync(self.members["code2"], self.team["id"])
+            self.peers.acknowledge(
+                self.members["code2"],
+                self.team["id"],
+                page["team"]["epoch"],
+                page["cursor"],
+            )
+            if not page["more"]:
+                break
+        quiet = self.peers.sync(self.members["code2"], self.team["id"])
+        self.assertNotIn("since_last_ack", quiet)
+
+        # Generate >10 changes after latest acked_at and verify hard 10-line cap.
+        rev = 1
+        for idx in range(12):
+            updated_member = self.peers.update_member(
+                self.members["agy1"],
+                self.team["id"],
+                "agy1",
+                rev,
+                lane=f"Step {idx}",
+            )
+            rev = updated_member["revision"]
+        bounded = self.peers.sync(self.members["code2"], self.team["id"])[
+            "since_last_ack"
+        ]
+        self.assertEqual(len(bounded), 10)
+        self.assertTrue(bounded[0].startswith("... (+"))
+        self.assertIn("Step 11", bounded[-1])
+
+    def test_since_last_ack_handles_monitor_refreshes_board_only_acks_races_self_edits_and_fallback(
+        self,
+    ):
+        import time
+        from native_team.availability import Availability, _save_availability
+        from native_team.peer_decisions import PeerDecisions
+        from native_team.peer_tasks import PeerTasks
+        from native_team.quota_store import RECORDER
+
+        tasks = PeerTasks(self.peers)
+        decisions = PeerDecisions(self.peers)
+        availability = Availability(self.store)
+        for alias in self.members:
+            self.sync(alias)
+
+        # 1. Monitor availability refreshes (recorded_by == RECORDER) give no digest.
+        with self.store.transaction() as db:
+            _save_availability(
+                db,
+                self.members["agy2"],
+                0,
+                "ready",
+                "Routine monitor refresh",
+                None,
+                time.time() + 1,
+                RECORDER,
+            )
+        self.assertNotIn(
+            "since_last_ack",
+            self.peers.sync(self.members["code2"], self.team["id"]),
+        )
+
+        # 2. Board-only change (0 new messages) is listed once and NOT repeated after sync + ack.
+        self.peers.board(
+            self.members["agy1"], self.team["id"], 0, "Board-only note", "Next"
+        )
+        seen = self.peers.sync(self.members["code2"], self.team["id"])
+        self.assertEqual(seen["messages"], [])
+        self.assertEqual(seen["since_last_ack"], ["board agy1 r1: Board-only note"])
+        self.peers.acknowledge(
+            self.members["code2"],
+            self.team["id"],
+            seen["team"]["epoch"],
+            seen["cursor"],
+        )
+        self.assertNotIn(
+            "since_last_ack",
+            self.peers.sync(self.members["code2"], self.team["id"]),
+        )
+
+        # 3. A change made BETWEEN a member's sync and its ack IS listed on the next sync.
+        first_read = self.peers.sync(self.members["code2"], self.team["id"])
+        self.peers.board(
+            self.members["agy1"],
+            self.team["id"],
+            1,
+            "Concurrent board edit between sync and ack",
+            "Next",
+        )
+        self.peers.acknowledge(
+            self.members["code2"],
+            self.team["id"],
+            first_read["team"]["epoch"],
+            first_read["cursor"],
+        )
+        next_read = self.peers.sync(self.members["code2"], self.team["id"])
+        self.assertEqual(
+            next_read["since_last_ack"],
+            ["board agy1 r2: Concurrent board edit between sync and ack"],
+        )
+        self.peers.acknowledge(
+            self.members["code2"],
+            self.team["id"],
+            next_read["team"]["epoch"],
+            next_read["cursor"],
+        )
+        self.assertNotIn(
+            "since_last_ack",
+            self.peers.sync(self.members["code2"], self.team["id"]),
+        )
+
+        # 4. A member's own board update, member edit, availability, proposal/vote, and task report
+        # do NOT appear in its own digest (checked immediately BEFORE ack, while peers DO see them).
+        self.sync("agy1")
+        own_task = tasks.create(
+            self.members["agy1"],
+            self.team["id"],
+            "code2",
+            "agy2",
+            "Self task",
+            "Check",
+            "self-filter-task",
+        )
+        self.sync("code2")
+
+        self.peers.board(
+            self.members["code2"], self.team["id"], 0, "My own board", "My next"
+        )
+        self.assertNotIn(
+            "since_last_ack",
+            self.peers.sync(self.members["code2"], self.team["id"]),
+        )
+
+        self.peers.update_member(
+            self.members["code2"],
+            self.team["id"],
+            "code2",
+            1,
+            lane="My own lane",
+            paths=["src"],
+        )
+        self.assertNotIn(
+            "since_last_ack",
+            self.peers.sync(self.members["code2"], self.team["id"]),
+        )
+
+        availability.set(self.members["code2"], 0, "ready", "My own note")
+        self.assertNotIn(
+            "since_last_ack",
+            self.peers.sync(self.members["code2"], self.team["id"]),
+        )
+
+        self.sync("code2")
+        claimed = tasks.take(self.members["code2"], self.team["id"])
+        tasks.report(
+            self.members["code2"],
+            own_task["id"],
+            claimed["revision"],
+            "My result",
+            "My evidence",
+        )
+        own_prop = decisions.propose(
+            self.members["code2"],
+            self.team["id"],
+            "My own proposal",
+            "Details",
+            ["code2", "agy1"],
+            "self-prop",
+        )
+        decisions.respond(
+            self.members["code2"], own_prop["id"], 1, "agree", "Own vote"
+        )
+        own_sync = self.peers.sync(self.members["code2"], self.team["id"])
+        self.assertNotIn("since_last_ack", own_sync)
+        peer_digest = self.peers.sync(self.members["agy2"], self.team["id"])[
+            "since_last_ack"
+        ]
+        self.assertTrue(any("board code2 r1: My own board" in l for l in peer_digest))
+        self.assertTrue(any("member code2 r2:" in l for l in peer_digest))
+        self.assertTrue(any("by code2" in l and "review" in l for l in peer_digest))
+
+        # 5. Crafted lane strings (or unexpected formatting errors) never break a teammate's sync.
+        from unittest.mock import patch
+
+        for alias in self.members:
+            self.sync(alias)
+        agy1_rev = next(
+            m["revision"]
+            for m in self.peers.sync(self.members["agy1"], self.team["id"])["members"]
+            if m["alias"] == "agy1"
+        )
+        for idx, crafted_lane in enumerate(
+            (
+                "x; write scopes={[1]: 2}. Reason: y",
+                "x; write scopes=" + "[" * 400,
+            )
+        ):
+            updated_agy1 = self.peers.update_member(
+                self.members["agy1"],
+                self.team["id"],
+                "agy1",
+                agy1_rev,
+                lane=crafted_lane,
+            )
+            agy1_rev = updated_agy1["revision"]
+            teammate_sync = self.peers.sync(self.members["code2"], self.team["id"])
+            self.assertTrue(
+                any(
+                    line.startswith(f"member agy1 r{agy1_rev}:")
+                    for line in teammate_sync["since_last_ack"]
+                )
+            )
+            self.peers.acknowledge(
+                self.members["code2"],
+                self.team["id"],
+                teammate_sync["team"]["epoch"],
+                teammate_sync["cursor"],
+            )
+
+        updated_agy1 = self.peers.update_member(
+            self.members["agy1"],
+            self.team["id"],
+            "agy1",
+            agy1_rev,
+            lane="Fallback guard check",
+        )
+        with patch(
+            "native_team.peers._format_member_change",
+            side_effect=RuntimeError("unexpected format error"),
+        ):
+            guarded_sync = self.peers.sync(self.members["code2"], self.team["id"])
+        self.assertTrue(
+            any("Member agy1:" in line for line in guarded_sync["since_last_ack"])
+        )
+        self.peers.acknowledge(
+            self.members["code2"],
+            self.team["id"],
+            guarded_sync["team"]["epoch"],
+            guarded_sync["cursor"],
+        )
+
+        # 6. A ledger without peer_sync_marks still syncs and acks via delivery fallback.
+        for alias in self.members:
+            self.sync(alias)
+        with closing(self.store.connect()) as db:
+            db.execute("DROP TABLE peer_sync_marks")
+        self.peers.board(
+            self.members["agy1"], self.team["id"], 2, "Fallback board update", "Next"
+        )
+        self.peers.update_member(
+            self.members["code3"],
+            self.team["id"],
+            "code3",
+            1,
+            lane="Own fallback member update",
+        )
+        self.peers.message(
+            self.members["agy1"],
+            self.team["id"],
+            "direct",
+            "Fallback ping",
+            "fallback-ping",
+            ["code3"],
+        )
+        fallback = self.peers.sync(self.members["code3"], self.team["id"])
+        self.assertEqual(fallback["since_last_ack"], ["board agy1 r3: Fallback board update"])
+        self.peers.acknowledge(
+            self.members["code3"],
+            self.team["id"],
+            fallback["team"]["epoch"],
+            fallback["cursor"],
+        )
+        self.assertNotIn(
+            "since_last_ack",
+            self.peers.sync(self.members["code3"], self.team["id"]),
+        )
+        self.assertIsNotNone(migrate(self.store))
+
+    def test_stale_scope_flags_idle_24h_paths_without_weakening_conflict_enforcement(
+        self,
+    ):
+        from native_team.peer_tasks import PeerTasks
+
+        tasks = PeerTasks(self.peers)
+        for alias in self.members:
+            self.sync(alias)
+
+        updated = self.peers.update_member(
+            self.members["code2"], self.team["id"], "code2", 1, paths=["src"]
+        )
+        fresh = self.peers.sync(self.members["agy1"], self.team["id"])
+        by_alias = {m["alias"]: m for m in fresh["members"]}
+        self.assertNotIn("stale_scope", by_alias["code2"])
+        self.assertNotIn("stale_scope", fresh)
+
+        # Backdate the path-declaration message past 24h; updating lane alone keeps paths age >24h.
+        with self.store.transaction() as db:
+            db.execute(
+                "UPDATE peer_messages SET created = created - 90000 WHERE team_id=? AND request_key=?",
+                (self.team["id"], f"member:{self.members['code2']}:{updated['revision']}"),
+            )
+        self.peers.update_member(
+            self.members["code2"],
+            self.team["id"],
+            "code2",
+            updated["revision"],
+            lane="Idle lane change without touching paths",
+        )
+
+        aged = self.peers.sync(self.members["agy1"], self.team["id"])
+        by_alias = {m["alias"]: m for m in aged["members"]}
+        self.assertTrue(by_alias["code2"].get("stale_scope"))
+        self.assertNotIn("stale_scope", by_alias["agy1"])
+        self.assertEqual([item["alias"] for item in aged["stale_scope"]], ["code2"])
+        self.assertEqual(aged["stale_scope"][0]["paths"], ["src"])
+
+        # Conflict enforcement in checkouts.conflicts() remains unchanged.
+        with self.assertRaises(TeamError):
+            self.peers.update_member(
+                self.members["agy2"], self.team["id"], "agy2", 1, paths=["src/sub"]
+            )
+
+        # While code2 owns ANY open task (ready, working, review, or blocked), stale_scope is NOT flagged.
+        self.sync("agy1")
+        created_task = tasks.create(
+            self.members["agy1"],
+            self.team["id"],
+            "code2",
+            "agy2",
+            "Active write",
+            "Verified",
+            "active-scope-task",
+            ["src/app.py"],
+        )
+        # ready state -> not stale
+        ready_sync = self.peers.sync(self.members["agy1"], self.team["id"])
+        self.assertNotIn("stale_scope", ready_sync)
+
+        # working state -> not stale
+        self.sync("code2")
+        claimed = tasks.take(self.members["code2"], self.team["id"])
+        working_sync = self.peers.sync(self.members["agy1"], self.team["id"])
+        by_alias = {m["alias"]: m for m in working_sync["members"]}
+        self.assertNotIn("stale_scope", by_alias["code2"])
+        self.assertNotIn("stale_scope", working_sync)
+
+        # review state (owner waiting for reviewer; may need scope on revise!) -> not stale
+        submitted = tasks.report(
+            self.members["code2"],
+            created_task["id"],
+            claimed["revision"],
+            "Ready for review",
+            "Unit tests pass",
+        )
+        review_sync = self.peers.sync(self.members["agy1"], self.team["id"])
+        by_alias = {m["alias"]: m for m in review_sync["members"]}
+        self.assertNotIn("stale_scope", by_alias["code2"])
+        self.assertNotIn("stale_scope", review_sync)
+
+        # Once accepted (no open tasks remaining) with paths still >24h old -> flagged stale again!
+        self.sync("agy2")
+        tasks.review(
+            self.members["agy2"],
+            created_task["id"],
+            submitted["revision"],
+            "accept",
+            "Looks good",
+        )
+        post_accept = self.peers.sync(self.members["agy1"], self.team["id"])
+        by_alias = {m["alias"]: m for m in post_accept["members"]}
+        self.assertTrue(by_alias["code2"].get("stale_scope"))
+        self.assertEqual(post_accept["stale_scope"][0]["path_count"], 1)
+
+        many_paths = self.peers.update_member(
+            self.members["code3"],
+            self.team["id"],
+            "code3",
+            1,
+            paths=["docs/a.md", "docs/b.md", "docs/c.md", "docs/d.md", "docs/e.md"],
+        )
+        with self.store.transaction() as db:
+            db.execute(
+                "UPDATE peer_messages SET created = created - 90000 WHERE team_id=? AND request_key=?",
+                (self.team["id"], f"member:{self.members['code3']}:{many_paths['revision']}"),
+            )
+        capped = self.peers.sync(self.members["agy1"], self.team["id"])
+        code3_hint = next(h for h in capped["stale_scope"] if h["alias"] == "code3")
+        self.assertEqual(len(code3_hint["paths"]), 3)
+        self.assertEqual(code3_hint["path_count"], 5)

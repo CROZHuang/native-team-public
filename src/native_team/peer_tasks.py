@@ -8,7 +8,39 @@ from .schema import has_task_changes
 from . import checkouts
 from .store import TeamError, checked, new_id
 from .availability import read_availability
+from .peers import _after_latest_ack
 from .quota_store import weekly_reserve_block
+
+MAX_UNVERIFIED_ITEMS = 16
+MAX_UNVERIFIED_LENGTH = 240
+
+
+def _validate_unverified(values):
+    if values is None:
+        return None
+    if not isinstance(values, list) or len(values) > MAX_UNVERIFIED_ITEMS:
+        raise TeamError(
+            f"Unverified items must be a list of at most {MAX_UNVERIFIED_ITEMS} strings"
+        )
+    return [checked(item, "Unverified item", MAX_UNVERIFIED_LENGTH) for item in values]
+
+
+def latest_unverified(db, task_id):
+    row = db.execute(
+        """SELECT snapshot FROM peer_task_history WHERE task_id=?
+           AND revision=(SELECT MAX(revision) FROM peer_task_history WHERE task_id=?
+           AND kind IN ('review','blocked','released','recovered'))""",
+        (task_id, task_id),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row[0])
+    except (ValueError, TypeError):
+        return None
+    if isinstance(data, dict) and "unverified" in data:
+        return data["unverified"]
+    return None
 
 
 class PeerTasks:
@@ -28,10 +60,12 @@ class PeerTasks:
             )
         return task
 
-    def _record(self, db, actor, task_id, kind, recipients=()):
+    def _record(self, db, actor, task_id, kind, recipients=(), *, snapshot_extra=None):
         task = dict(
             db.execute("SELECT * FROM peer_tasks WHERE id=?", (task_id,)).fetchone()
         )
+        snapshot = {**task, **snapshot_extra} if snapshot_extra else task
+        stamp = _after_latest_ack(db, task["team_id"])
         db.execute(
             "INSERT INTO peer_task_history(task_id,revision,actor,kind,snapshot,created) VALUES(?,?,?,?,?,?)",
             (
@@ -39,8 +73,8 @@ class PeerTasks:
                 task["revision"],
                 actor,
                 kind,
-                json.dumps(task, ensure_ascii=False),
-                time.time(),
+                json.dumps(snapshot, ensure_ascii=False),
+                stamp,
             ),
         )
         if recipients:
@@ -181,6 +215,9 @@ class PeerTasks:
                 if loc:
                     task.update(dict(loc))
             task["changes"] = change_manifest.latest(db, task_id)
+            unverified = latest_unverified(db, task_id)
+            if unverified is not None:
+                task["unverified"] = unverified
             return {"task": task, "history": history}
 
     def take(self, actor, team_id):
@@ -221,12 +258,22 @@ class PeerTasks:
             }
 
     def report(
-        self, actor, task_id, revision, result, evidence, *, blocked=False, changes=None
+        self,
+        actor,
+        task_id,
+        revision,
+        result,
+        evidence,
+        *,
+        blocked=False,
+        changes=None,
+        unverified=None,
     ):
         result, evidence = (
             checked(result, "Result"),
             checked(evidence, "Evidence or blocker"),
         )
+        cleaned_unverified = _validate_unverified(unverified)
         with self.store.transaction() as db:
             task = self._task(db, actor, task_id, revision, active=False)
             team = db.execute(
@@ -276,7 +323,21 @@ class PeerTasks:
                 }
                 if not recipients & active:
                     recipients.update(active)
-            return self._record(db, actor, task_id, state, recipients)
+            recorded = self._record(
+                db,
+                actor,
+                task_id,
+                state,
+                recipients,
+                snapshot_extra=(
+                    {"unverified": cleaned_unverified}
+                    if cleaned_unverified is not None
+                    else None
+                ),
+            )
+            if cleaned_unverified is not None:
+                return {**recorded, "unverified": cleaned_unverified}
+            return recorded
 
     def review(self, actor, task_id, revision, decision, explanation):
         if decision not in {"accept", "revise", "block"}:

@@ -19,13 +19,18 @@ from .claude_quota import (
 )
 from .peers import PeerStore
 from .quota_capture import finite, read_json
-from .schema import has_native_quota
+from .schema import has_native_quota, has_quota_holds
 from .store import CLAUDE_ALIASES, TeamError, new_id
 
 RECORDER = "native quota monitor"
 # A hold's resume time and a window's reset count as the same moment within this margin.
 WINDOW_MATCH_SECONDS = 300
 FRESH_SECONDS = 300
+# A quota hold lasts until its reset plus this margin (the value of recovery.RESET_GRACE;
+# recovery imports this module, so the constant cannot come from there).
+HOLD_GRACE_SECONDS = 90
+# Weekly windows are the longest; a reset further away than this is not trusted to hold.
+HOLD_LIMIT_SECONDS = 8 * 86400
 
 
 def applicable(window, provider, model):
@@ -810,14 +815,19 @@ class QuotaStore:
             ]
         return [w for w in view["windows"] if w["applies"] and not w["stale"]]
 
-    def reconcile(self, *, now=None, threshold=10, include_claude=False):
+    def reconcile(self, *, now=None, threshold=10, include_claude=False, critical=None):
         stamp = time.time() if now is None else now
         if not finite(threshold) or not 0 <= threshold <= 30:
             raise TeamError("Quota warning threshold must be 0–30 percent")
+        if critical is None:
+            critical = self._critical_percent()
+        if not finite(critical) or not 0 <= critical <= 15:
+            raise TeamError("Quota critical threshold must be 0–15 percent")
         transitions = []
         with self.store.transaction() as db:
             if not has_native_quota(db):
                 return []
+            holds = has_quota_holds(db)
             claude_shared = (
                 include_claude
                 and isinstance(parse_shared_claude(self.store.state), tuple)
@@ -1165,14 +1175,24 @@ class QuotaStore:
                             json.dumps(observations, ensure_ascii=False),
                         ),
                     )
-                if (
-                    posture in {"cooldown", "conserve"}
-                    and (not prior or prior["posture"] != posture)
-                ) or (
+                release = bool(
                     prior
                     and prior["posture"] == "cooldown"
                     and posture in {"normal", "conserve"}
+                )
+                entering = posture in {"cooldown", "conserve"} and (
+                    not prior or prior["posture"] != posture
+                )
+                if (
+                    holds
+                    and entering
+                    and not release
+                    and self._already_announced(db, row["member_id"], posture, stamp)
                 ):
+                    # W1b: an unknown spell between two readings of the same low or
+                    # exhausted window is not news; a new reset window is.
+                    entering = False
+                if entering or release:
                     transitions.append(
                         {
                             "member_id": row["member_id"],
@@ -1181,10 +1201,210 @@ class QuotaStore:
                             "account_key": row["account_key"],
                         }
                     )
+                    if holds:
+                        self._record_announcement(
+                            db,
+                            row["member_id"],
+                            posture,
+                            self._episode_reset(posture, reset, known, threshold),
+                            stamp,
+                        )
+                elif holds and posture == "normal":
+                    # Only an unknown spell is transparent: a real recovery ends the
+                    # announced episode, so a later drop in the same window is news again.
+                    db.execute(
+                        """UPDATE native_quota_holds SET notified_posture='normal',notified_reset=NULL,updated=?
+                        WHERE member_id=? AND notified_posture IS NOT NULL AND notified_posture<>'normal'""",
+                        (stamp, row["member_id"]),
+                    )
+            if holds:
+                self._sync_quota_holds(db, rows, stamp, critical)
             self._sync_dynamic_hold_resets(db, rows, stamp, threshold)
             transitions.extend(self._release_holds(db, rows, stamp, threshold))
             self._notify(db, transitions)
         return transitions
+
+    def _critical_percent(self):
+        """The configured critical line; no or an invalid configuration means none."""
+        from .quota_collector import configuration  # the collector imports this module
+
+        try:
+            config = configuration(self.store.state)
+        except (OSError, ValueError):
+            return 0
+        return config["critical_percent"] if config["enabled"] else 0
+
+    @staticmethod
+    def _episode_reset(posture, reset, known, threshold):
+        """When the announced cooldown/conserve episode ends: its binding windows' reset."""
+        if posture == "cooldown":
+            return reset
+        if posture != "conserve":
+            return None
+        low = [
+            w
+            for w in known
+            if w.get("remaining") is not None and w["remaining"] <= threshold
+        ]
+        resets = [w.get("resets_at") for w in low]
+        if low and all(finite(r) and r > 0 for r in resets):
+            return max(resets)
+        return None
+
+    @staticmethod
+    def _already_announced(db, member_id, posture, stamp):
+        note = db.execute(
+            "SELECT notified_posture,notified_reset FROM native_quota_holds WHERE member_id=?",
+            (member_id,),
+        ).fetchone()
+        return bool(
+            note
+            and note["notified_posture"] == posture
+            and (note["notified_reset"] is None or stamp < note["notified_reset"])
+        )
+
+    @staticmethod
+    def _record_announcement(db, member_id, posture, episode_reset, stamp):
+        db.execute(
+            """INSERT INTO native_quota_holds(member_id,notified_posture,notified_reset,updated)
+            VALUES(?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET
+            notified_posture=excluded.notified_posture,notified_reset=excluded.notified_reset,
+            updated=excluded.updated""",
+            (member_id, posture, episode_reset, stamp),
+        )
+
+    def _sync_quota_holds(self, db, rows, stamp, critical):
+        """W1: one bounded hold per member, read by its waits.
+
+        The policy verdict holds an exhausted (cooldown) member until its known reset, and
+        a window at or below the critical line holds until that window's reset. Each
+        window is judged on its freshest reading across the member's account: a sleeping
+        member is held, and released, by a sibling's reading. An aging reading or an
+        unknown posture keeps a critical hold: missing evidence is not recovery. It ends
+        at its own time, when a model switch leaves the bucket inapplicable, or when a
+        newer reading reports the bucket again. An unknown reset never holds, and neither
+        does one more than HOLD_LIMIT_SECONDS away.
+        """
+        seen = set()
+        for row in rows:
+            member = row["member_id"]
+            seen.add(member)
+            prior = db.execute(
+                "SELECT * FROM native_quota_holds WHERE member_id=?", (member,)
+            ).fetchone()
+            parts = []
+            if row["association"] == "verified":
+                policy = db.execute(
+                    "SELECT posture,resets_at,evidence_at,blocking_windows FROM native_quota_policy WHERE member_id=?",
+                    (member,),
+                ).fetchone()
+                if (
+                    policy
+                    and policy["posture"] == "cooldown"
+                    and finite(policy["resets_at"])
+                    and policy["resets_at"] > 0
+                    and policy["resets_at"] + HOLD_GRACE_SECONDS > stamp
+                    and policy["resets_at"] - stamp <= HOLD_LIMIT_SECONDS
+                ):
+                    blocking = json.loads(policy["blocking_windows"])
+                    if row["provider"] in {"agy", "claude"}:
+                        # After a model switch only the current family's buckets bind.
+                        blocking = current_blocking(
+                            blocking, row["provider"], row["model"]
+                        )
+                    parts.extend(
+                        {
+                            "kind": "cooldown",
+                            "bucket": bucket,
+                            "until": policy["resets_at"] + HOLD_GRACE_SECONDS,
+                            "evidence_at": policy["evidence_at"],
+                        }
+                        for bucket in blocking
+                    )
+                freshest = {}
+                for source in self._fresh_account_sources(db, row, stamp):
+                    view = source_view(source, now=stamp)
+                    for w in self._effective_windows(source, view, stamp):
+                        if w.get("remaining") is None or not applicable(
+                            w, row["provider"], row["model"]
+                        ):
+                            continue
+                        at = w.get("observed_at", source["observed_at"])
+                        if w["bucket"] not in freshest or at > freshest[w["bucket"]][0]:
+                            freshest[w["bucket"]] = (at, w)
+                reported = {}
+                for w_at, w in freshest.values():
+                    reported[w["bucket"]] = w_at
+                    reset = w.get("resets_at")
+                    if (
+                        critical > 0
+                        and 0 < w["remaining"] <= critical
+                        and finite(reset)
+                        and stamp < reset <= stamp + HOLD_LIMIT_SECONDS
+                    ):
+                        parts.append(
+                            {
+                                "kind": "critical",
+                                "bucket": w["bucket"],
+                                "until": reset + HOLD_GRACE_SECONDS,
+                                "evidence_at": w_at,
+                                # What applicable() needs to judge a later model switch.
+                                **{k: w[k] for k in ("group", "model") if k in w},
+                            }
+                        )
+                held = {p["bucket"] for p in parts}
+                for part in json.loads(prior["binding"]) if prior else []:
+                    if (
+                        part.get("kind") == "critical"
+                        and part["bucket"] not in held
+                        and finite(part.get("until"))
+                        and part["until"] > stamp
+                        and applicable(part, row["provider"], row["model"])
+                        # A newer reading of this bucket decides; it no longer holds.
+                        and not (
+                            part["bucket"] in reported
+                            and reported[part["bucket"]] > part["evidence_at"]
+                        )
+                    ):
+                        parts.append(part)
+            self._save_hold(db, member, prior, parts, stamp)
+        # A member no longer reconciled here (left its teams, or Claude management was
+        # switched off) keeps no automatic hold: without fresh judgement, fail open.
+        for stale in db.execute(
+            "SELECT * FROM native_quota_holds WHERE hold_until IS NOT NULL"
+        ).fetchall():
+            if stale["member_id"] not in seen:
+                self._save_hold(db, stale["member_id"], stale, [], stamp)
+
+    @staticmethod
+    def _save_hold(db, member_id, prior, parts, stamp):
+        parts = sorted(parts, key=lambda p: (p["bucket"], p["kind"]))
+        value = (
+            max((p["until"] for p in parts), default=None),
+            None
+            if not parts
+            else "cooldown"
+            if any(p["kind"] == "cooldown" for p in parts)
+            else "critical",
+            json.dumps(parts, sort_keys=True),
+            max((p["evidence_at"] for p in parts), default=None),
+        )
+        if prior and (
+            prior["hold_until"],
+            prior["kind"],
+            prior["binding"],
+            prior["evidence_at"],
+        ) == value:
+            return
+        if not prior and not parts:
+            return
+        db.execute(
+            """INSERT INTO native_quota_holds(member_id,hold_until,kind,binding,evidence_at,updated)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET hold_until=excluded.hold_until,
+            kind=excluded.kind,binding=excluded.binding,evidence_at=excluded.evidence_at,
+            updated=excluded.updated""",
+            (member_id, *value, stamp),
+        )
 
     @staticmethod
     def _latest_cooldown_reset(row, prior, related, stamp):
