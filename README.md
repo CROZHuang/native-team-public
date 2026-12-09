@@ -75,12 +75,20 @@ tracks account-level limits across enrolled teammates and standalone interactive
     dispatch; they trigger `conserve` at `7%` and a short checkpoint `cooldown` at `1%`
     until the 5-hour reset.
 - **Quota holds in waits**: After `native-team migrate`, the monitor records one bounded
-  hold per member. An exhausted window, or one at or below `critical_percent`, holds the
-  member's `--mode actionable` wait until that window's reset plus 90 seconds. Pending work
-  is reported when the hold ends, so a member that has run out is not woken into a turn it
-  cannot finish. A newer reading above the line, or a model switch that leaves the window
-  inapplicable, ends the hold early. A window with an unknown reset never holds. `conserve`
-  and `cooldown` notices are sent once per window, not again after each gap in readings.
+  hold per member. A window at or below `critical_percent`, or an exhausted one, holds the
+  member's `--mode actionable` and `--mode all` waits until that window's reset plus 90
+  seconds. A newer reading above the line, or a model switch that leaves the window
+  inapplicable, ends the hold early.
+  - **Above 0%**: pending work is reported when the hold ends, so a member that is about
+    to run out is not woken into a turn it cannot finish.
+  - **Exhausted (0%)**: the member is also in `cooldown`, which ends only on a fresh
+    reading after the reset. Until then its wait returns at the idle deadline after the hold,
+    not at the reset itself.
+  - **Unknown reset, or one more than 8 days away**: no timed hold is recorded. An
+    exhausted window still keeps the member in `cooldown` until a fresh reading.
+
+  `conserve` and `cooldown` notices are sent once per window, not again after each gap in
+  readings.
 - **Dynamic reset tracking and hooks**: Window-bound holds, recovery schedules, and
   Codex wake guards track shifting provider `resets_at` timestamps in both directions
   and defer wakes until post-reset verification succeeds. Optional read-only CLI hooks
