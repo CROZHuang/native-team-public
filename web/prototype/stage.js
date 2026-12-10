@@ -300,7 +300,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
       if (!place) return;
       if (alias) {
         const below = 13 + (TAG.h + 5) * Math.max(1, view.reserve.get(alias) || 0);
-        const above = 48; // Clearance for the perched bot and transient speech bubble above top-row cards.
+        const above = 60; // Clearance for the perched bot and transient speech bubble above top-row cards.
         grow(place.x, place.y + (below - above) / 2, SEAT.w, SEAT.h + above + below);
       }
       else grow(0, 0, HUB.w, HUB.h);
@@ -389,6 +389,8 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
   function botMarkup(provider) {
     const key = String(provider || "").toLowerCase();
     const kind = key === "claude" || key === "codex" || key === "agy" ? key : "other";
+    // Three dots run above the head of a mascot at work, just clear of whatever it wears there.
+    const dots = { claude: -4.2, codex: -4.2, agy: 2.4, other: -3.2 }[kind];
     const body = {
       claude: `<circle class="bot-ear" cx="7.5" cy="25" r="3.4"/><circle class="bot-ear" cx="44.5" cy="25" r="3.4"/>
         <g class="bot-antenna"><path class="bot-stem" d="M26 12V7.2"/><path class="bot-crest" d="M26 2.2v6.6M22.7 5.5h6.6M23.7 3.2l4.6 4.6M28.3 3.2l-4.6 4.6"/></g>
@@ -428,20 +430,21 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
               <rect class="bot-eye" x="28.4" y="23.2" width="6.2" height="2.7" rx="1.35"/>
             </g>
             <path class="bot-mouth" d="M24 29.7h4"/>
-            <g class="bot-busy"><circle cx="38.6" cy="8.4" r="1.75"/><circle cx="43.6" cy="6.2" r="1.75"/><circle cx="48.6" cy="8.4" r="1.75"/></g>
+            <g class="bot-busy"><circle cx="18.6" cy="${dots}" r="2.7"/><circle cx="26" cy="${dots}" r="2.7"/><circle cx="33.4" cy="${dots}" r="2.7"/></g>
           </g>
           <g class="bot-face face-review">
-            <circle class="bot-eye" cx="20.2" cy="25" r="2.9"/><circle class="bot-spark" cx="19.3" cy="23.9" r=".95"/>
-            <path class="bot-mouth" d="M28.6 25.4q2.9-2.2 5.8 0M28.4 21.8q3-1.4 6 .3M23.6 29.6q2.4 1.3 4.8-.4"/>
+            <circle class="bot-eye" cx="20.2" cy="25.2" r="3.3"/><circle class="bot-spark" cx="19.1" cy="23.9" r="1.1"/>
+            <path class="bot-mouth" d="M28.6 26.6q2.9-1.8 5.8 0M28 20.9q3.2-1.6 6.6 .1M23.8 30.3q2.2 1.1 4.4-.5"/>
           </g>
           <g class="bot-face face-blocked">
             <path class="bot-mouth" d="M18.2 22.5l4.2 2.3-4.2 2.3M33.8 22.5l-4.2 2.3 4.2 2.3M22.5 29.9q1.8-1.4 3.5 0t3.5 0"/>
             <g class="bot-pip"><circle cx="43.5" cy="9" r="5.5"/><path d="M43.5 6.3v3.2M43.5 11.4v.4"/></g>
           </g>
           <g class="bot-face face-conserve">
-            <circle class="bot-eye" cx="21.4" cy="25" r="2.1"/><circle class="bot-eye" cx="32.4" cy="25" r="2.1"/>
-            <path class="bot-mouth" d="M23.5 29.6h5"/>
-            <path class="bot-sweat" d="M41.5 16c0 2.5-2 4.1-2 5.4a2 2 0 0 0 4 0c0-1.3-2-2.9-2-5.4Z"/>
+            <path class="bot-brow" d="M18.2 22.3l4.6-1.9M34.6 22.3l-4.6-1.9"/>
+            <circle class="bot-eye" cx="21.4" cy="25.8" r="2"/><circle class="bot-eye" cx="32.4" cy="25.8" r="2"/>
+            <path class="bot-mouth" d="M23.5 30.2h5"/>
+            <path class="bot-sweat" d="M46.2 8.4c0 3.1-2.6 5-2.6 6.9a2.6 2.6 0 0 0 5.2 0c0-1.9-2.6-3.8-2.6-6.9Z"/>
           </g>
           <g class="bot-face face-sleeping">
             <path class="bot-mouth" d="M17.8 25.4q2.7 2.4 5.4 0M28.8 25.4q2.7 2.4 5.4 0"/>
@@ -459,9 +462,9 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
             <path class="bot-eye" d="M22.8 28.4h6.4a3.2 2.8 0 0 1-6.4 0Z"/>
           </g>
           <g class="bot-face face-receiving">
-            <circle class="bot-eye" cx="20.4" cy="24.6" r="3"/><circle class="bot-spark" cx="19.5" cy="23.4" r="1"/>
-            <circle class="bot-eye" cx="31.6" cy="24.6" r="3"/><circle class="bot-spark" cx="30.7" cy="23.4" r="1"/>
-            <path class="bot-mouth" d="M22.8 29q3.2 2.6 6.4 0"/>
+            <path class="bot-starry" d="M20.3 20.5l1.25 2.65 2.65 1.25-2.65 1.25-1.25 2.65-1.25-2.65-2.65-1.25 2.65-1.25ZM31.7 20.5l1.25 2.65 2.65 1.25-2.65 1.25-1.25 2.65-1.25-2.65-2.65-1.25 2.65-1.25Z"/>
+            <path class="bot-mouth" d="M22.6 29.6q3.4 2.6 6.8 0"/>
+            <path class="bot-tick" d="M40.9 8.6l1.5-3.2M45 11.6l3.1-2.2M46.4 16.2l3.6-.5"/>
           </g>
           <g class="bot-face face-lifted">
             <circle class="bot-ring" cx="20.5" cy="24.8" r="2.7"/><circle class="bot-ring" cx="31.5" cy="24.8" r="2.7"/>
@@ -846,7 +849,8 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     const node = document.createElement("span");
     node.className = "bubble";
     node.textContent = words;
-    node.style.transform = `translate(${Math.round(seat.x - SEAT.w / 2 + 62)}px, ${Math.round(seat.y - SEAT.h / 2 - 14)}px) translateY(-100%)`;
+    // The bubble starts beside the mascot and rests above the model label, which sits at the same place.
+    node.style.transform = `translate(${Math.round(seat.x - SEAT.w / 2 + 62)}px, ${Math.round(seat.y - SEAT.h / 2 - 26)}px) translateY(-100%)`;
     box.append(node);
     view.hush = setTimeout(() => node.remove(), 3200);
   }

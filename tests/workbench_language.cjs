@@ -412,6 +412,51 @@ test("an opening the reader never saw is not marked as seen", async () => {
     assert.deepEqual(await look("ada"), { head: "bot-work", scan: "bot-scan", dots: "bot-busy" });
     assert.equal(await busy.locator('.seat[data-seat="ben"]').getAttribute("data-mood"), "sleeping");
     assert.equal((await look("ben")).dots, false);
+    // What moves at work keeps one beat: the dots run once per bob, the eyes sweep once per two.
+    const beat = await busy.locator('.seat[data-seat="ada"]').evaluate(node => [".bot-head", ".bot-busy circle", ".bot-scan"].map(part => parseFloat(getComputedStyle(node.querySelector(part)).animationDuration)));
+    assert.ok(beat[0] > 0 && beat[1] === beat[0] && beat[2] === 2 * beat[0], beat.join());
+    // The dots are large enough to see at the zoom the view opens with, and stay clear of the model label.
+    const dots = await busy.locator('.seat[data-seat="ada"]').evaluate(node => {
+      const zoom = node.getBoundingClientRect().width / node.offsetWidth, label = node.querySelector(".seat-model").getBoundingClientRect();
+      const boxes = [...node.querySelectorAll(".bot-busy circle")].map(dot => dot.getBoundingClientRect());
+      return { size: Math.min(...boxes.map(box => box.width)) / zoom, clear: boxes.every(box => box.right + 6 * zoom <= label.left || box.bottom + 6 * zoom <= label.top) };
+    });
+    assert.ok(dots.size >= 4.5 && dots.clear, JSON.stringify(dots));
+    // A member who is switched off loses every bright colour, the crest included.
+    const crest = await busy.locator('.seat[data-seat="cho"]').evaluate(node => {
+      const paint = () => [getComputedStyle(node.querySelector(".bot-crest")).stroke, getComputedStyle(node.querySelector(".face-off .bot-mouth")).stroke];
+      const awake = paint(), mood = node.dataset.mood;
+      node.dataset.mood = "off";
+      const off = paint();
+      node.dataset.mood = mood;
+      return { awake, off };
+    });
+    assert.notEqual(crest.awake[0], crest.awake[1]);
+    assert.equal(crest.off[0], crest.off[1]);
+    // Whatever state a card is in, its mascot wears exactly one face, and no two states share one.
+    const faces = await busy.locator('.seat[data-seat="cho"]').evaluate(node => {
+      const mood = node.dataset.mood, shown = () => [...node.querySelectorAll(".bot-face")].filter(face => getComputedStyle(face).display !== "none").map(face => face.classList[1]).join("+");
+      const seen = ["idle", "working", "review", "blocked", "conserve", "sleeping", "off"].map(name => { node.dataset.mood = name; return shown(); });
+      node.dataset.mood = "idle";
+      ["seat-speaking", "seat-receiving", "seat-lifted"].forEach(name => { node.classList.add(name); seen.push(shown()); node.classList.remove(name); });
+      node.dataset.mood = mood;
+      return seen;
+    });
+    assert.ok(new Set(faces).size === 10 && faces.every(face => /^face-[a-z]+$/.test(face)), faces.join());
+    // Receiving is told from idle by its "noticed" marks, saving quota by its worried brows.
+    assert.equal(await busy.locator('.seat[data-seat="cho"] .face-receiving .bot-tick').count(), 1);
+    assert.equal(await busy.locator('.seat[data-seat="cho"] .face-idle .bot-tick').count(), 0);
+    assert.equal(await busy.locator('.seat[data-seat="cho"] .face-conserve .bot-brow').count(), 1);
+    // A speech bubble rests above the model label of the card that speaks, never across it.
+    await busy.locator(".transport-scrub").evaluate(element => { element.value = "0"; element.dispatchEvent(new Event("input", { bubbles: true })); });
+    const replay = busy.locator('[data-stage-action="play"]');
+    if (await replay.getAttribute("aria-pressed") !== "true") await replay.click();
+    await busy.locator(".bubble").waitFor({ state: "attached", timeout: 9000 });
+    const rest = await busy.evaluate(() => {
+      const bubble = document.querySelector(".bubble").getBoundingClientRect(), label = document.querySelector('.seat[data-seat="ada"] .seat-model').getBoundingClientRect();
+      return { across: Math.min(bubble.right, label.right) - Math.max(bubble.left, label.left), above: label.top - bubble.bottom };
+    });
+    assert.ok(rest.across > 0 && rest.above >= 2, JSON.stringify(rest));
     // Days later every line is still dashed and flowing, only slower, and a quiet team still stirs.
     const later = await visit(1700500000);
     const lines = await later.locator(".arc").evaluateAll(nodes => nodes.map(node => {
