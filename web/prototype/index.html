@@ -13,6 +13,7 @@
   <script src="./i18n.js" defer></script>
   <script src="./data-source.js" defer></script>
   <script src="./workflow.js" defer></script>
+  <script src="./stage.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body>
@@ -54,13 +55,15 @@
       <div class="workspace-body">
         <section id="team-header" class="team-header" aria-labelledby="team-title"></section>
         <div class="tab-bar" role="tablist" aria-label="团队视图">
+          <button id="tab-stage" type="button" role="tab" data-tab="stage" aria-controls="panel-stage">现场</button>
           <button id="tab-overview" type="button" role="tab" data-tab="overview" aria-controls="panel-overview">工作进展</button>
           <button id="tab-tasks" type="button" role="tab" data-tab="tasks" aria-controls="panel-tasks">任务与评审 <span id="task-count" class="tab-count"></span></button>
           <button id="tab-activity" type="button" role="tab" data-tab="activity" aria-controls="panel-activity">协作动态</button>
           <button id="tab-workflow" type="button" role="tab" data-tab="workflow" aria-controls="panel-workflow">协作图</button>
           <button id="tab-memory" type="button" role="tab" data-tab="memory" aria-controls="panel-memory">团队记忆</button>
         </div>
-        <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0"></section>
+        <section id="panel-stage" class="tab-panel" role="tabpanel" aria-labelledby="tab-stage" tabindex="0"></section>
+        <section id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview" tabindex="0" hidden></section>
         <section id="panel-tasks" class="tab-panel" role="tabpanel" aria-labelledby="tab-tasks" tabindex="0" hidden></section>
         <section id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-activity" tabindex="0" hidden></section>
         <section id="panel-workflow" class="tab-panel" role="tabpanel" aria-labelledby="tab-workflow" tabindex="0" hidden></section>

@@ -7,7 +7,7 @@ const { chromium } = require("playwright");
 
 const assets = process.env.WORKBENCH_ASSETS || path.join(__dirname, "../web/prototype");
 const files = { "index.html": "text/html", "styles.css": "text/css", "mark.svg": "image/svg+xml",
-  "i18n.js": "text/javascript", "app.js": "text/javascript", "workflow.js": "text/javascript", "data-source.js": "text/javascript" };
+  "i18n.js": "text/javascript", "app.js": "text/javascript", "workflow.js": "text/javascript", "stage.js": "text/javascript", "data-source.js": "text/javascript" };
 const pageOf = items => ({ items, total: items.length, next_cursor: null });
 const team = {
   id: "test", name: "待评审", project: "/sample", purpose: "A sample", state: "active", read_at: 1700000000,
@@ -99,6 +99,281 @@ test("switch workbench language and preserve original records and route", async 
     await page.getByRole("group", { name: "Interface language" }).getByRole("button", { name: "中文" }).click();
     await page.getByRole("button", { name: "重新读取" }).waitFor();
     assert.equal(await page.locator("html").getAttribute("lang"), "zh-CN");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+// The live view: what lies where, and what a drag, a click, a scrub and a zoom do.
+const hold = { recorded: true, held: true, resume_due: false, status: "cooldown", posture: "cooldown" };
+const ready = { recorded: true, held: false, resume_due: false, status: "ready", posture: "normal", recorded_by: "native quota monitor" };
+const hop = (id, target_type, target_id, kind, state, actor, at, recipients) => ({ id, target_type, target_id, kind, state, actor, at, recipients });
+const liveTeam = {
+  id: "live", name: "Live sample", project: "/sample", purpose: "A sample", state: "active", read_at: 1700000900,
+  members: [
+    { alias: "ada", provider: "codex", state: "active", current: "Writing", availability: ready },
+    { alias: "ben", provider: "agy", state: "active", current: "Reviewing", availability: { ...hold, resume_after: null, recorded_by: "ben" } },
+    { alias: "cho", provider: "claude", state: "active", current: "Waiting", availability: { ...hold, resume_after: null, recorded_by: "native quota monitor" } }
+  ],
+  decisions: pageOf([{ id: "d2", topic: "Open question", proposal: "Should the sample wait?", state: "disputed", responses: [] }]),
+  decision_counts: { agreed: 1 }, task_counts: { working: 1, review: 1, blocked: 1 },
+  tasks: pageOf([
+    { id: "t1", brief: "First task", state: "review", owner: "ada", reviewer: "cho", requester: "cho", writes: [] },
+    { id: "t2", brief: "Second task", state: "blocked", owner: "cho", reviewer: "ada", requester: "ada", writes: [] },
+    { id: "t3", brief: "Third task", state: "working", owner: "cho", reviewer: "ben", requester: "ben", writes: [] }
+  ]),
+  activity: pageOf([{ id: "m1", seq: 1, kind: "direct", author: "ada", body: "# Plan for today\nThe second line stays in the record.", created: 1700000100, recipients: 1, received: 1, acknowledged: 0 }]),
+  workflow: { task_ids: ["t1", "t2", "t3"], decision_ids: ["d1"], messages: [], truncated: true, events: [
+    { ...hop("member:ben:joined", "member", "join-ben", "joined", "active", "ada", 1700000050), member: "ben", seq: 0, revision: 0 },
+    hop("message:1", "message", "m1", "direct", "received", "ada", 1700000100, [{ alias: "ben", received: true }]),
+    hop("task:t1:1", "task", "t1", "assigned", "ready", "cho", 1700000200),
+    hop("task:t1:2", "task", "t1", "claimed", "working", "ada", 1700000300),
+    hop("decision:d1:1", "decision", "d1", "proposed", "proposed", "ada", 1700000400),
+    hop("decision:d1:2", "decision", "d1", "decision", "agreed", "ben", 1700000500),
+    hop("task:t2:1", "task", "t2", "claimed", "working", "cho", 1700000550),
+    hop("task:t2:2", "task", "t2", "released", "blocked", "cho", 1700000580),
+    hop("task:t1:3", "task", "t1", "review", "review", "ada", 1700000600)
+  ] }
+};
+
+let liveReads = 0;
+test("live view shows the record and keeps a drag apart from a click", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER });
+  try {
+    const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width: 1280, height: 900 } });
+    const errors = [];
+    await context.route("**/*", async route => {
+      const { hostname, pathname } = new URL(route.request().url());
+      assert.equal(hostname, "127.0.0.1");
+      if (pathname === "/config.js") return route.fulfill({ contentType: "text/javascript", body: 'window.nativeTeamMode = "live";' });
+      if (pathname === "/api/teams") return route.fulfill({ json: { teams: [liveTeam], read_at: liveTeam.read_at } });
+      if (pathname === "/api/teams/live") { liveReads++; return route.fulfill({ json: liveTeam }); }
+      if (pathname === "/api/quota") return route.fulfill({ json: { read_at: liveTeam.read_at, providers: {} } });
+      const file = pathname === "/" ? "index.html" : pathname.slice(1);
+      if (!Object.hasOwn(files, file)) return route.fulfill({ status: 404, body: "" });
+      return route.fulfill({ body: await readFile(path.join(assets, file)), contentType: files[file] + "; charset=utf-8" });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto("http://127.0.0.1:31236/");
+    await page.locator(".stage .seat").first().waitFor();
+    assert.equal(await page.getByRole("tab", { name: "现场" }).getAttribute("aria-selected"), "true");
+    assert.equal(await page.locator(".seat").count(), 3);
+    assert.equal(await page.locator(".seat.seat-unjoined").count(), 0);
+    // One line per direction that carried something: ada → ben, cho → ada, ada → cho.
+    assert.equal(await page.locator(".arc-group").count(), 3);
+    // A pause a member recorded is not a quota claim; only the monitor's hold is.
+    assert.equal(await page.locator('.seat[data-seat="ben"] .seat-note').textContent(), "已暂停");
+    assert.equal(await page.locator('.seat[data-seat="cho"] .seat-note').textContent(), "额度受限，暂停中");
+    assert.equal((await page.locator(".seats").textContent()).includes("%"), false);
+    // Perched mini-bots match provider silhouettes, reflect present holds neutrally, and do not animate under reduced motion.
+    assert.equal(await page.locator('.seat[data-seat="ada"] .bot.bot-codex').count(), 1);
+    assert.equal(await page.locator('.seat[data-seat="ben"] .bot.bot-agy').count(), 1);
+    assert.equal(await page.locator('.seat[data-seat="cho"] .bot.bot-claude').count(), 1);
+    assert.equal(await page.locator('.seat[data-seat="ada"]').getAttribute("data-mood"), "idle");
+    assert.equal(await page.locator('.seat[data-seat="ben"]').getAttribute("data-mood"), "sleeping");
+    assert.equal(await page.locator('.seat[data-seat="cho"]').getAttribute("data-mood"), "sleeping");
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll(".bot, .bot *")].reduce((n, el) => n + el.getAnimations().length, 0)), 0);
+    const matBounds = await page.locator(".mat").boundingBox();
+    for (const bot of await page.locator(".bot").all()) {
+      const box = await bot.boundingBox();
+      assert.ok(box.y >= matBounds.y, "a perched bot clips past the top of the canvas");
+    }
+    // Open tasks lie with whoever acts next, and stay clear of the replay bar.
+    assert.equal(await page.locator(".tag").count(), 3);
+    const bar = await page.locator(".transport").boundingBox();
+    for (const tag of await page.locator(".tag").all()) {
+      const box = await tag.boundingBox();
+      assert.ok(box.y + box.height <= bar.y, "a task tag is hidden behind the replay bar");
+    }
+    assert.equal((await page.locator(".commons").textContent()).replace(/\s+/g, " ").trim(), "1 项决定已确定 0 个任务已验收");
+    // A drag rearranges and is remembered; it does not open the session's details.
+    const seat = page.locator('.seat[data-seat="ada"]');
+    const before = await seat.boundingBox();
+    await page.mouse.move(before.x + 40, before.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(before.x + 140, before.y + 70, { steps: 6 });
+    await page.mouse.up();
+    assert.equal(await page.locator("#detail-dialog[open]").count(), 0);
+    assert.notDeepEqual(await seat.boundingBox(), before);
+    assert.ok(await page.evaluate(() => JSON.parse(localStorage.getItem("native-team:stage-layout:v2")).live.ada));
+    await seat.click();
+    await page.locator("#detail-dialog[open]").waitFor();
+    await page.keyboard.press("Escape");
+    // The scrubber shows an earlier moment: the first task has only been assigned to ada.
+    await page.locator(".transport-scrub").evaluate(element => { element.value = "3"; element.dispatchEvent(new Event("input", { bubbles: true })); });
+    await page.locator(".stage.stage-past").waitFor();
+    assert.ok((await page.locator(".transport-caption").textContent()).includes("First task"));
+    assert.equal(await page.locator(".tag").count(), 1);
+    assert.equal((await page.locator(".commons").textContent()).replace(/\s+/g, " ").trim(), "0 项决定已确定 0 个任务已验收");
+    await page.locator(".transport-scrub").evaluate(element => { element.value = element.max; element.dispatchEvent(new Event("input", { bubbles: true })); });
+    assert.equal(await page.locator(".stage.stage-past").count(), 0);
+    // A message's caption opens the record and quotes its first line.
+    const scrubTo = value => page.locator(".transport-scrub").evaluate((element, to) => { element.value = String(to); element.dispatchEvent(new Event("input", { bubbles: true })); }, value);
+    // Before ben was added, ben's card and the lines to it are absent; the arrival is an event of its own.
+    await scrubTo(0);
+    assert.equal(await page.locator('.seat[data-seat="ben"].seat-unjoined[aria-hidden="true"][tabindex="-1"]').count(), 1);
+    assert.equal(await page.locator(".seat.seat-unjoined").count(), 1);
+    assert.equal(await page.locator('.arc-group[data-to="ben"]').isVisible(), false);
+    await scrubTo(1);
+    assert.equal(await page.locator(".seat.seat-unjoined").count(), 0);
+    assert.equal(await page.locator('.arc-group[data-to="ben"]').isVisible(), true);
+    assert.equal(await page.locator(".caption-open").textContent(), "ada 把 ben 加入团队");
+    assert.equal(await page.locator(".caption-open").getAttribute("data-detail"), "member");
+    assert.equal(await page.locator(".tick-member").count(), 1);
+    // Older history is not loaded, so the shared totals of that moment are not claimed.
+    assert.equal((await page.locator(".commons").textContent()).replace(/\s+/g, " ").trim(), "– 项决定已确定 – 个任务已验收");
+    await scrubTo(2);
+    assert.equal(await page.locator(".caption-words").textContent(), "「Plan for today」");
+    await page.locator(".caption-open").click();
+    await page.locator("#detail-dialog[open]").waitFor();
+    assert.ok((await page.locator("#detail-dialog").textContent()).includes("The second line stays in the record."));
+    await page.keyboard.press("Escape");
+    // Scrubbing to event 3 shows ada working; present holds do not bleed onto past moments.
+    await scrubTo(4);
+    assert.equal(await page.locator('.seat[data-seat="ada"]').getAttribute("data-mood"), "working");
+    assert.equal(await page.locator('.seat[data-seat="ben"]').getAttribute("data-mood"), "idle");
+    // The agreed decision is not among the loaded records, so its caption is plain text.
+    await scrubTo(6);
+    assert.equal(await page.locator(".caption-open").count(), 0);
+    assert.equal(await page.locator(".caption-words").count(), 0);
+    // A released task stays with its executor, marked as blocked; the past shows no waiting decisions.
+    await scrubTo(8);
+    assert.ok((await page.locator(".transport-caption").textContent()).includes("放下了「Second task」"));
+    assert.equal(await page.locator('.tag[data-id="t2"]').getAttribute("data-state"), "blocked");
+    assert.equal(await page.locator('.seat[data-seat="cho"]').getAttribute("data-mood"), "blocked");
+    assert.equal(await page.locator(".waiting").isVisible(), false);
+    await scrubTo(9);
+    assert.equal(await page.locator('.seat[data-seat="ben"]').getAttribute("data-mood"), "sleeping");
+    assert.equal(await page.locator('.seat[data-seat="cho"]').getAttribute("data-mood"), "sleeping");
+    // A decision that still waits is shown in the present, and opens.
+    assert.equal(await page.locator(".pending").count(), 1);
+    assert.ok((await page.locator(".pending").textContent()).includes("Open question"));
+    await page.locator(".pending").click();
+    await page.locator("#detail-dialog[open]").waitFor();
+    await page.keyboard.press("Escape");
+    // The refresh switch mirrors the toolbar control, and nothing is read while it says manual.
+    const auto = page.locator('[data-stage-action="auto"]');
+    assert.equal(await auto.getAttribute("aria-pressed"), "false");
+    const quiet = liveReads;
+    await page.waitForTimeout(400);
+    assert.equal(liveReads, quiet);
+    await auto.click();
+    assert.equal(await page.locator("#refresh-interval").inputValue(), "10");
+    assert.equal(await auto.getAttribute("aria-pressed"), "true");
+    await page.selectOption("#refresh-interval", "0");
+    assert.equal(await auto.getAttribute("aria-pressed"), "false");
+    // The wheel zooms, and 0 fits everything again.
+    const zoom = await page.locator(".zoom-level").textContent();
+    const mat = await page.locator(".mat").boundingBox();
+    await page.mouse.move(mat.x + 60, mat.y + 120);
+    await page.mouse.wheel(0, -400);
+    assert.notEqual(await page.locator(".zoom-level").textContent(), zoom);
+    await page.locator(".mat").focus();
+    await page.keyboard.press("0");
+    // Since the last visit: the first visit left a mark, nothing new stays quiet, and new exchanges are counted.
+    const mark = () => page.evaluate(() => JSON.parse(localStorage.getItem("native-team:stage-seen:v1") || "{}").live);
+    assert.equal(await mark(), "task:t1:3");
+    await page.reload();
+    await page.locator(".stage .seat").first().waitFor();
+    assert.equal(await page.locator(".caption-idle").count(), 1);
+    liveTeam.workflow.events.push(
+      hop("message:2", "message", "m2", "direct", "received", "ben", 1700000800, [{ alias: "ada", received: true }]),
+      hop("message:3", "message", "m3", "direct", "received", "cho", 1700000850, [{ alias: "ada", received: false }]));
+    await page.reload();
+    await page.locator(".stage .seat").first().waitFor();
+    assert.equal((await page.locator(".transport-caption").textContent()).trim(), "上次来过之后有 2 次新的来往");
+    assert.equal(await mark(), "message:3");
+    // The workflow tab lists the arrival as what it is, not as a decision.
+    await page.getByRole("tab", { name: "协作图" }).click();
+    await page.locator('[data-workflow-mode="timeline"]').click();
+    assert.ok((await page.locator(".workflow-timeline").textContent()).includes("ben 加入团队"));
+    // Another tab keeps working, and the default tab does not capture team navigation.
+    await page.getByRole("tab", { name: "任务与评审" }).click();
+    assert.equal(new URL(page.url()).hash, "#live/tasks");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+// Leaving the tab before the opening replay starts must not count the new exchanges as seen.
+test("an opening the reader never saw is not marked as seen", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER });
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await context.route("**/*", async route => {
+      const { hostname, pathname } = new URL(route.request().url());
+      assert.equal(hostname, "127.0.0.1");
+      if (pathname === "/config.js") return route.fulfill({ contentType: "text/javascript", body: 'window.nativeTeamMode = "live";' });
+      if (pathname === "/api/teams") return route.fulfill({ json: { teams: [liveTeam], read_at: liveTeam.read_at } });
+      if (pathname === "/api/teams/live") return route.fulfill({ json: liveTeam });
+      if (pathname === "/api/quota") return route.fulfill({ json: { read_at: liveTeam.read_at, providers: {} } });
+      const file = pathname === "/" ? "index.html" : pathname.slice(1);
+      if (!Object.hasOwn(files, file)) return route.fulfill({ status: 404, body: "" });
+      return route.fulfill({ body: await readFile(path.join(assets, file)), contentType: files[file] + "; charset=utf-8" });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const events = liveTeam.workflow.events;
+    const seen = events.at(-3).id, last = events.at(-1).id;
+    await page.addInitScript(mark => {
+      if (sessionStorage.getItem("marked")) return;
+      sessionStorage.setItem("marked", "1");
+      localStorage.setItem("native-team:stage-seen:v1", JSON.stringify({ live: mark }));
+    }, seen);
+    const mark = () => page.evaluate(() => JSON.parse(localStorage.getItem("native-team:stage-seen:v1") || "{}").live);
+    await page.goto("http://127.0.0.1:31236/");
+    await page.locator(".stage .seat").first().waitFor();
+    assert.ok((await page.locator(".transport-caption").textContent()).includes("2"));
+    // Away before the replay begins: it must not run unseen, and the mark must not move.
+    await page.getByRole("tab", { name: "任务与评审" }).click();
+    await page.waitForTimeout(5200);
+    assert.equal(await mark(), seen);
+    // Back on the tab the opening starts again, and only its end moves the mark.
+    await page.getByRole("tab", { name: "现场" }).click();
+    await page.locator(".stage.stage-replaying").waitFor();
+    assert.equal(await mark(), seen);
+    await page.locator(".stage:not(.stage-replaying)").waitFor({ timeout: 12000 });
+    assert.equal(await mark(), last);
+    // Scrubbing straight to the present is seeing it: the mark moves and no opening follows.
+    const second = await context.newPage();
+    second.setDefaultTimeout(5000);
+    second.on("pageerror", error => errors.push(error.message));
+    await second.addInitScript(mark => localStorage.setItem("native-team:stage-seen:v1", JSON.stringify({ live: mark })), seen);
+    await second.goto("http://127.0.0.1:31236/");
+    await second.locator(".stage .seat").first().waitFor();
+    assert.equal(await second.evaluate(() => JSON.parse(localStorage.getItem("native-team:stage-seen:v1")).live), seen);
+    const scrub = value => second.locator(".transport-scrub").evaluate((node, to) => {
+      node.value = to === "end" ? node.max : to;
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+    }, value);
+    // A scrub into the past ends the pending opening for good, also across a tab change.
+    await scrub("1");
+    await second.getByRole("tab", { name: "任务与评审" }).click();
+    await second.getByRole("tab", { name: "现场" }).click();
+    await second.waitForTimeout(2400);
+    assert.equal(await second.locator(".stage.stage-replaying").count(), 0);
+    assert.equal(await second.locator(".transport-scrub").inputValue(), "1");
+    assert.equal(await second.evaluate(() => JSON.parse(localStorage.getItem("native-team:stage-seen:v1")).live), seen);
+    await scrub("end");
+    assert.equal(await second.evaluate(() => JSON.parse(localStorage.getItem("native-team:stage-seen:v1")).live), last);
+    // A first visit opens on the team forming. Pressing play before that opening starts
+    // continues it (the arrival, then the latest exchanges) and does not run through everything.
+    const third = await context.newPage();
+    third.setDefaultTimeout(5000);
+    third.on("pageerror", error => errors.push(error.message));
+    await third.addInitScript(() => localStorage.removeItem("native-team:stage-seen:v1"));
+    await third.goto("http://127.0.0.1:31236/");
+    await third.locator(".stage .seat-unjoined").waitFor({ state: "attached" });
+    const play = third.locator('[data-stage-action="play"]');
+    if (await play.getAttribute("aria-pressed") !== "true") await play.click();
+    await third.waitForFunction(() => Number(document.querySelector(".transport-scrub").value) > 1);
+    assert.equal(await third.locator(".transport-scrub").inputValue(), String(events.length - 4));
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

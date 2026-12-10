@@ -6,6 +6,19 @@ TASK_LIMIT = 30
 DECISION_LIMIT = 20
 EVENT_LIMIT = 200
 MESSAGE_LIMIT = 100
+JOIN_LIMIT = 50
+
+
+def event_order(event):
+    # At one instant an arrival comes first: nothing reaches a member before they have joined.
+    arrival = event["target_type"] == "member"
+    return (
+        event["at"],
+        not arrival,
+        event["seq"] if arrival else 0,
+        event["target_id"],
+        event["revision"],
+    )
 # Peer prose kinds shown as collaboration; system notices (membership, quota,
 # lifecycle, decision) stay out. Only addressed kinds become graph edges.
 MESSAGE_KINDS = ("handoff", "direct", "blocker", "user_instruction")
@@ -131,12 +144,17 @@ def workflow_history(db, team_id, tasks, decisions):
             }
         )
     events.sort(key=lambda e: (e["at"], e["target_id"], e["revision"]))
-    truncated |= len(events) > EVENT_LIMIT
+    # Every later member's arrival stays in view however old it is; the rest of the room
+    # goes to the latest exchanges.
+    joins = join_history(db, team_id)[-JOIN_LIMIT:]
+    room = EVENT_LIMIT - len(joins)
+    truncated |= len(events) > room
+    events = sorted([*joins, *events[-room:]], key=event_order)
     return {
         "task_ids": task_ids,
         "decision_ids": decision_ids,
         "messages": messages,
-        "events": events[-EVENT_LIMIT:],
+        "events": events,
         "truncated": truncated,
         "invalid_records": invalid,
         "limits": {
@@ -145,8 +163,58 @@ def workflow_history(db, team_id, tasks, decisions):
             "messages": MESSAGE_LIMIT,
             "events": EVENT_LIMIT,
         },
-        "scope": "Selected tasks' recorded revisions, retained decision proposals/outcomes, and the latest handoff, direct, blocker and user-instruction messages (metadata and delivery receipt only); not a complete audit log.",
+        "scope": "Selected tasks' recorded revisions, retained decision proposals/outcomes, and the latest handoff, direct, blocker and user-instruction messages (metadata and delivery receipt only); not a complete audit log. Later members' arrivals come from the team's membership messages.",
     }
+
+
+def join_history(db, team_id):
+    """One event for each member who was added after the team was formed.
+
+    The ledger keeps no join time. It keeps the messages that record each change: the
+    "created" message was delivered to every founder, and the first membership message
+    about anyone else is the moment that member was added, sent by whoever added them.
+    Without the "created" message founders cannot be told from later members, so nothing
+    is reported.
+    """
+    formed = db.execute(
+        """SELECT id,sender FROM peer_messages
+        WHERE team_id=? AND kind='membership' AND request_key='created' ORDER BY seq LIMIT 1""",
+        (team_id,),
+    ).fetchone()
+    if not formed:
+        return []
+    founders = {formed["sender"]} | {
+        row["recipient"]
+        for row in db.execute(
+            "SELECT recipient FROM peer_deliveries WHERE message_id=?", (formed["id"],)
+        )
+    }
+    rows = db.execute(
+        """SELECT p.member_id,n.alias,m.id,m.seq,m.created,a.alias AS actor
+        FROM peer_members p JOIN members n ON n.id=p.member_id
+        JOIN peer_messages m ON m.id=(
+            SELECT id FROM peer_messages WHERE team_id=p.team_id AND kind='membership'
+            AND request_key LIKE 'member:' || p.member_id || ':%' ORDER BY seq LIMIT 1)
+        JOIN members a ON a.id=m.sender
+        WHERE p.team_id=? ORDER BY m.seq""",
+        (team_id,),
+    ).fetchall()
+    return [
+        {
+            "id": f"member:{row['alias']}:joined",
+            "target_type": "member",
+            "target_id": row["id"],
+            "kind": "joined",
+            "state": "active",
+            "actor": row["actor"],
+            "member": row["alias"],
+            "at": row["created"],
+            "revision": row["seq"],
+            "seq": row["seq"],
+        }
+        for row in rows
+        if row["member_id"] not in founders
+    ]
 
 
 def message_history(db, team_id):

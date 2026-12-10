@@ -151,6 +151,9 @@ window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decis
         const to = (event.recipients || []).map((r) => r.alias).join(t("、"));
         return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(messageLabels[event.kind] || event.kind)}</span>${status}</div>${detailButton("event", event.target_id, loaded?.title || t("消息 #{0}", event.seq), "event-title")}<p class="view-note">${t("消息 #{0}{1}", event.seq, to ? t(" · 发给 {0}", esc(to)) : "")}</p></div></li>`;
       }
+      if (event.target_type === "member") {
+        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(t("成员加入"))}</span></div>${detailButton("member", event.member, t("{0} 加入团队", event.member), "event-title")}</div></li>`;
+      }
       const record = (event.target_type === "task" ? item.tasks : item.decisions).find((entry) => entry.id === event.target_id);
       const status = (event.target_type === "task" ? taskStates : decisionStates)[event.state] || event.state || t("状态无法读取");
       return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(kinds[event.kind] || event.kind)}</span>${badge(status, event.state || "unknown")}</div>${detailButton(event.target_type, event.target_id, record?.title || t("查看记录"), "event-title")}<p class="view-note">${t("修订 {0}{1}", event.revision, event.round > 0 ? t(" · 返修轮次 {0}", event.round) : "")}</p></div></li>`;

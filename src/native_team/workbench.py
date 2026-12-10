@@ -28,6 +28,7 @@ FILES = {
     "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
     "/data-source.js": ("data-source.js", "text/javascript; charset=utf-8"),
     "/workflow.js": ("workflow.js", "text/javascript; charset=utf-8"),
+    "/stage.js": ("stage.js", "text/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/mark.svg": ("mark.svg", "image/svg+xml"),
 }

@@ -4,12 +4,12 @@
   const { t, locale } = window.nativeTeamI18n;
   const source = window.nativeTeamSource;
   let teams = [];
-  const tabs = ["overview", "tasks", "activity", "workflow", "memory"];
+  const tabs = ["stage", "overview", "tasks", "activity", "workflow", "memory"];
   const teamStates = { active: t("协作中"), paused: t("已暂停"), done: t("已完成"), cancelled: t("已取消") };
   const taskStates = { ready: t("待开始"), working: t("进行中"), review: t("待评审"), accepted: t("已验收"), blocked: t("受阻"), cancelled: t("已取消") };
   const decisionStates = { pending: t("待判断"), proposed: t("待回应"), disputed: t("有异议"), agreed: t("已确定"), superseded: t("已被替代") };
   const activityTypes = { decision: t("需求与决定"), review: t("交付与评审"), result: t("交付与评审"), update: t("进展更新") };
-  const state = { teamId: "", tab: "overview", taskFilter: "all", activityFilter: "all", taskQuery: "", activityQuery: "", workflowMode: "graph", scenario: "normal", loading: false, error: "", moreLoading: false, readAt: null };
+  const state = { teamId: "", tab: "stage", taskFilter: "all", activityFilter: "all", taskQuery: "", activityQuery: "", workflowMode: "graph", scenario: "normal", loading: false, error: "", moreLoading: false, readAt: null };
   const $ = (selector) => document.querySelector(selector);
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
   const team = () => teams.find((item) => item.id === state.teamId);
@@ -35,6 +35,7 @@
     if ($("#detail-dialog").open) return t("查看详情中，已暂停");
     if (document.activeElement?.matches("input, textarea, select")) return t("输入中，已暂停");
     if (state.moreLoading || team()?.historyExpanded) return t("浏览历史中，已暂停；手动刷新可恢复");
+    if (state.tab === "stage" && stage.busy()) return t("正在重播，已暂停");
     return "";
   }
 
@@ -58,7 +59,7 @@
   function preserveView(draw) {
     const active = document.activeElement;
     const id = active?.id;
-    const attributes = ["data-team", "data-detail", "data-id", "data-task-filter", "data-activity-filter", "data-workflow-mode"];
+    const attributes = ["data-team", "data-detail", "data-id", "data-task-filter", "data-activity-filter", "data-workflow-mode", "data-stage-action"];
     const selector = id ? `#${CSS.escape(id)}` : attributes.filter((name) => active?.hasAttribute(name)).map((name) => `[${name}="${CSS.escape(active.getAttribute(name))}"]`).join("");
     const selection = active?.matches('input[type="search"]') ? [active.selectionStart, active.selectionEnd] : null;
     const x = window.scrollX, y = window.scrollY;
@@ -200,7 +201,7 @@
   }
 
   function navigate(teamId, tab, updateHistory = true) {
-    const nextTab = tabs.includes(tab) ? tab : "overview";
+    const nextTab = tabs.includes(tab) ? tab : "stage";
     const teamChanged = state.teamId !== teamId;
     if ($("#detail-dialog").open) $("#detail-dialog").close();
     if (state.teamId !== teamId || state.tab !== nextTab) { cancelPagination(); cancelDetail(); }
@@ -514,6 +515,8 @@
       <section class="memory-sources"><h3>${t("成果与依据")}</h3>${source.live ? (memory.taskIds.length ? `<div class="memory-evidence-links">${memory.taskIds.map((id) => detailButton("task", id, item.tasks.find((task) => task.id === id).title, "outline-button")).join("")}</div>` : `<p class="muted">${t("已加载记录中尚无已验收任务。")}</p>`) : list(memory.evidence, "memory-list")}<p class="view-note">${source.live ? t("来源为已有共享工作板、决定和任务证据；未生成 AI 总结。更早的任务可在“任务与评审”中继续加载。") : t("当前均为示例条目。真实接入后，这里应指向可检查的共享成果。")}</p></section>`;
   }
 
+  const stage = window.nativeTeamStage({ esc, providerAvatar, providerLabel, availabilityLabel, taskStates });
+
   function renderPanel() {
     preserveView(renderPanelContents);
   }
@@ -527,6 +530,7 @@
       $(`#panel-${tab}`).hidden = !active;
     });
     const panel = $(`#panel-${state.tab}`);
+    if (state.tab !== "stage") stage.rest();
     if (!item?.loaded) {
       panel.innerHTML = state.error
         ? emptyContent(t("暂时无法读取团队记录"), state.error) + `<div class="empty-action"><button type="button" class="outline-button" data-refresh>${t("重新读取")}</button></div>`
@@ -538,7 +542,9 @@
       panel.innerHTML = emptyContent(t("团队已登记，还没有共享记录"), t("下一次成员发布主线、结果或检查点后，会展示在这里。可以先在原生会话中自然讨论。")) + `<div class="empty-action"><button type="button" class="outline-button" data-retry>${t("返回有内容的示例")}</button></div>`;
     } else {
       const kind = state.tab === "tasks" ? "task" : state.tab === "activity" ? "activity" : null;
-      if (kind && panel.dataset.teamId === item.id && panel.querySelector(`#${kind}-results`)) {
+      if (state.tab === "stage") {
+        stage.render(item, panel);
+      } else if (kind && panel.dataset.teamId === item.id && panel.querySelector(`#${kind}-results`)) {
         updateRecordPanel(item, kind);
       } else {
         panel.innerHTML = state.tab === "workflow"
@@ -678,7 +684,7 @@
     const button = event.target.closest('button, [role="button"][data-detail]');
     if (!button) return;
     if (button.dataset.team) {
-      navigate(button.dataset.team, "overview");
+      navigate(button.dataset.team, state.tab);
       $(`[data-team="${CSS.escape(state.teamId)}"]`)?.focus();
     }
     if (button.dataset.tab) navigate(state.teamId, button.dataset.tab);
@@ -797,6 +803,7 @@
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (state.tab === "workflow" && !$("#detail-dialog").open) renderPanel();
+      if (state.tab === "stage") stage.resized();
     }, 150);
   });
   window.addEventListener("pagehide", () => { clearTimeout(refreshTimer); controller?.abort(); pageController?.abort(); detailController?.abort(); });

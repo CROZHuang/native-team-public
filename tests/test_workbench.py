@@ -10,6 +10,7 @@ from native_team.peer_tasks import PeerTasks
 from native_team.peer_decisions import PeerDecisions
 from native_team.store import Store, TeamError
 from native_team.workbench_data import directory, team_detail, record_page
+from native_team.workbench_workflow import event_order
 from native_team.workbench import make_server
 from native_team.availability import Availability
 from test_peers import PeerFixture
@@ -177,6 +178,43 @@ class WorkbenchReadTests(WorkbenchFixture):
         self.assertLessEqual(len(result["events"]), 200)
         self.assertTrue(result["truncated"])
         self.assertEqual(self.dump(), before)
+
+    def test_workflow_reports_each_later_join_once_and_never_a_founder(self):
+        team = self.team["id"]
+        self.store.join("agy", "late", self.root, None)
+        added = self.peers.update_member(
+            self.members["agy1"], team, "late", 0, lane="Late lane", state="active",
+            user_instruction="User adds late",
+        )
+        self.peers.update_member(
+            self.members["agy1"], team, "late", added["revision"], lane="Changed lane",
+            user_instruction="User edits the lane",
+        )
+        self.peers.update_member(self.members["code2"], team, "code2", 1, lane="Own lane")
+        before = self.dump()
+        events = team_detail(self.store.state, team)["workflow"]["events"]
+        self.assertEqual(self.dump(), before)
+        joins = [e for e in events if e["target_type"] == "member"]
+        self.assertEqual(
+            [(e["id"], e["member"], e["actor"], e["kind"]) for e in joins],
+            [("member:late:joined", "late", "agy1", "joined")],
+        )
+        self.assertEqual(events, sorted(events, key=lambda e: e["at"]))
+        # At one instant the arrival sorts before anything sent to the new member.
+        welcome = self.peers.message(self.members["agy1"], team, "direct", "Welcome", "wf-welcome", ["late"])
+        with closing(self.store.connect()) as db:
+            db.execute("UPDATE peer_messages SET created=1700000000.0 WHERE team_id=?", (team,))
+            db.commit()
+        order = [e["id"] for e in team_detail(self.store.state, team)["workflow"]["events"]]
+        self.assertLess(order.index("member:late:joined"), order.index(f"message:{welcome['seq']}"))
+        arrival = {"at": 5.0, "target_type": "member", "target_id": "z", "revision": 9, "seq": 9}
+        sent = {"at": 5.0, "target_type": "message", "target_id": "a", "revision": 3, "seq": 3}
+        self.assertEqual(sorted([sent, arrival], key=event_order), [arrival, sent])
+        with closing(self.store.connect()) as db:
+            db.execute("UPDATE peer_messages SET request_key='formed-elsewhere' WHERE team_id=? AND request_key='created'", (team,))
+            db.commit()
+        events = team_detail(self.store.state, team)["workflow"]["events"]
+        self.assertEqual([e for e in events if e["target_type"] == "member"], [])
 
     def test_workflow_message_flows_use_team_deliveries_and_metadata_only(self):
         team = self.team["id"]
@@ -520,6 +558,7 @@ class WorkbenchHTTPTests(WorkbenchFixture):
             ("i18n.js", "text/javascript"),
             ("data-source.js", "text/javascript"),
             ("workflow.js", "text/javascript"),
+            ("stage.js", "text/javascript"),
         ):
             with self.subTest(asset=name):
                 self.assertIn(("./" + name).encode(), html)
