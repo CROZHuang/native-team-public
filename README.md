@@ -51,7 +51,12 @@ into a warning tier or cooldown, **Overview** and the member detail drawer displ
 actionable alert badge alongside the dynamically tracked expected reset time.
 
 For terminal troubleshooting or status-line collection setup, run `native-team quota`
-(or `native-team quota --json`). For agy and Claude Code, status-line callbacks can be
+(or `native-team quota --json`). On Linux it also lists, for each connected agy or Claude
+Code session, how many inbox waits run inside that session's own client, so a session that
+is idle with no wait armed stands out. In the workbench, a member with unread messages and
+no such wait carries a note that the messages will not wake it. A count of zero is normal
+while a session is in the middle of a turn, and nothing is said about a closed session or
+on a system where local processes cannot be inspected. For agy and Claude Code, status-line callbacks can be
 forwarded with `native-team workbench-quota-stream agy --` or
 `native-team workbench-quota-stream claude --` followed by your existing renderer:
 
@@ -101,7 +106,9 @@ tracks account-level limits across enrolled teammates and standalone interactive
     exhausted window still keeps the member in `cooldown` until a fresh reading.
 
   `conserve` and `cooldown` notices are sent once per window, not again after each gap in
-  readings.
+  readings. A session whose own status line does not report the low window does not start a
+  new notice each time it reads normal: the announced episode ends when that window is read
+  again above the threshold, or when it resets.
 - **Dynamic reset tracking and hooks**: Window-bound holds, recovery schedules, and
   Codex wake guards track shifting provider `resets_at` timestamps in both directions
   and defer wakes until post-reset verification succeeds. Optional read-only CLI hooks
@@ -153,7 +160,7 @@ Configure each participating client's native MCP settings to launch the installe
 
 In each chosen conversation, call `team_join` with an alias and the same absolute project directory. Codex uses its own thread UUID. Claude binds its own session UUID to an approved lane such as `claude-art`; the dedicated project-pinned lane requires separate local setup. Credentials and approvals stay with the native client.
 
-Once the sessions have joined, one peer calls `peer_team` with the participating aliases. Peers use `team_state`, `peer_sync` and `peer_ack` to receive shared context. They can send a `peer_message`, assign a task with `peer_task_create`, and record the review separately from receipt. `peer_sync` also returns `since_last_ack`: up to ten one-line changes by other peers (boards, task transitions, decisions, member changes) since the snapshot the member last acknowledged. A `stale_scope` hint names members whose declared paths have not changed for 24 hours while they own no open task. `peer_task_report` accepts an optional `unverified` list of up to 16 short items, which the reviewer sees with the task. An idle agy or Claude session can arm its own read-only `native-team wait --project … --alias … --mode actionable`. Work arriving while a client is closed remains available when it reconnects.
+Once the sessions have joined, one peer calls `peer_team` with the participating aliases. Peers use `team_state`, `peer_sync` and `peer_ack` to receive shared context. They can send a `peer_message`, assign a task with `peer_task_create`, and record the review separately from receipt. `peer_sync` also returns `since_last_ack`: up to ten one-line changes by other peers (boards, task transitions, decisions, member changes) since the snapshot the member last acknowledged. A `stale_scope` hint names members whose declared paths have not changed for 24 hours while they own no open task. `peer_task_report` accepts an optional `unverified` list of up to 16 short items, which the reviewer sees with the task. An executor reports once per claim. `blocked=True` means only that the work could not be done (no access, missing input, out of quota); finished work whose result is bad news, such as failing tests, is a normal report with the findings in `result`, so the reviewer can tell "could not do it" from "did it, and here is what is wrong". An idle agy or Claude session can arm its own read-only `native-team wait --project … --alias … --mode actionable`. Work arriving while a client is closed remains available when it reconnects.
 
 All participating clients must reach the same local state directory. The default is `.local/state/native-team` in the user's home. Put `--state PATH` before the subcommand to use a different private directory. On Windows choose an NTFS location with account-appropriate access controls.
 

@@ -627,6 +627,56 @@ class PeerTaskTests(PeerFixture):
                 first["id"],
             )
 
+    def test_the_reporting_rule_in_the_tool_description_matches_the_code(self):
+        from native_team import peer_tools
+
+        registered = {}
+
+        class DummyMCP:
+            def tool(self):
+                def wrap(fn):
+                    registered[fn.__name__] = fn
+                    return fn
+
+                return wrap
+
+        peer_tools.register(DummyMCP(), self.peers, lambda: self.members["code2"])
+        report = registered["peer_task_report"]
+        for phrase in (
+            "reports once per claim",
+            "blocked=True means only that you could not do the work",
+            "is a normal report",
+            "anything you did not check in unverified",
+        ):
+            self.assertIn(phrase, report.__doc__)
+
+        # Finished work whose result is bad news: a normal report, with the findings.
+        self.create("bad-news")
+        claim = self.tasks.take(self.members["code2"], self.team["id"])
+        done = report(
+            claim["id"],
+            claim["revision"],
+            "Ran the suite: 3 of 40 tests fail",
+            "Log excerpt of the three failures",
+            unverified=["Windows"],
+        )
+        self.assertEqual((done["state"], done["unverified"]), ("review", ["Windows"]))
+        # Once per claim: the same executor cannot report that claim again.
+        with self.assertRaisesRegex(TeamError, "Only the current claimed executor"):
+            report(claim["id"], done["revision"], "Again", "Again")
+        # Work that could not be done: the only case for blocked=True.
+        self.create("no-access")
+        second = self.tasks.take(self.members["code2"], self.team["id"])
+        self.assertNotEqual(second["id"], claim["id"])
+        stuck = report(
+            second["id"],
+            second["revision"],
+            "Could not start",
+            "No access to the fixture",
+            blocked=True,
+        )
+        self.assertEqual(stuck["state"], "blocked")
+
     def test_unverified_items_validate_round_trip_show_in_review_sync_and_stay_optional(
         self,
     ):

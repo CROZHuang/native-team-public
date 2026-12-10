@@ -13,6 +13,7 @@ import time
 from .quota_capture import (
     agy_runtime,
     atomic_json,
+    claude_client,
     finite,
     process_info,
     pseudonym,
@@ -38,15 +39,13 @@ def capture_directory(state):
     return directory
 
 
-def enrolled_agy_runtimes(db, state, proc=Path("/proc")):
-    """Correlate an enrolled MCP connection's actual flock owner and CLI ancestor.
+ENROLLED = """SELECT m.id,m.alias,m.project FROM members m WHERE m.provider=?
+    AND EXISTS(SELECT 1 FROM peer_members pm JOIN peer_teams t ON t.id=pm.team_id
+        WHERE pm.member_id=m.id AND pm.state='active' AND t.state IN ('active','paused'))"""
 
-    Inspect only OS process metadata. Never read cmdline, environ or conversations.
-    Multiple aliases under one native runtime are ambiguous and remain unbound.
-    """
-    rows = db.execute("""SELECT m.id,m.alias,m.project FROM members m WHERE m.provider='agy'
-        AND EXISTS(SELECT 1 FROM peer_members pm JOIN peer_teams t ON t.id=pm.team_id
-            WHERE pm.member_id=m.id AND pm.state='active' AND t.state IN ('active','paused'))""").fetchall()
+
+def flock_owners(proc=Path("/proc")):
+    """The process holding each exclusive advisory flock, by (major, minor, inode)."""
     locks = {}
     for line in (proc / "locks").read_text().splitlines():
         parts = line.split()
@@ -57,16 +56,47 @@ def enrolled_agy_runtimes(db, state, proc=Path("/proc")):
             locks[(int(major, 16), int(minor, 16), int(inode))] = int(parts[4])
         except ValueError:
             continue
+    return locks
+
+
+def alias_lock_owner(state, provider, project, alias, locks):
+    """The live MCP connection holding this alias (see identity.py), as a pid, or None."""
+    digest = hashlib.sha256(f"{project}\0{alias}".encode()).hexdigest()
+    try:
+        stat = (Path(state) / f"{provider}-{digest}.lock").stat()
+    except FileNotFoundError:
+        return None
+    return locks.get((os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino))
+
+
+def enrolled_claude_clients(db, state, proc=Path("/proc")):
+    """The Claude Code process above each enrolled lane's live MCP connection: {pid: member}.
+
+    A lane's alias lock is held by its own MCP server, and the client is that server's
+    nearest Claude Code ancestor. Inspect only OS process metadata. Never read cmdline,
+    environ or conversations. Two lanes under one client are ambiguous and remain unbound.
+    """
+    locks = flock_owners(proc)
+    found = {}
+    for row in db.execute(ENROLLED, ("claude",)).fetchall():
+        pid = alias_lock_owner(state, "claude", row["project"], row["alias"], locks)
+        client = claude_client(pid, proc) if pid else None
+        if client:
+            found.setdefault(client["pid"], []).append(row["id"])
+    return {pid: members[0] for pid, members in found.items() if len(members) == 1}
+
+
+def enrolled_agy_runtimes(db, state, proc=Path("/proc")):
+    """Correlate an enrolled MCP connection's actual flock owner and CLI ancestor.
+
+    Inspect only OS process metadata. Never read cmdline, environ or conversations.
+    Multiple aliases under one native runtime are ambiguous and remain unbound.
+    """
+    rows = db.execute(ENROLLED, ("agy",)).fetchall()
+    locks = flock_owners(proc)
     candidates = {}
     for row in rows:
-        digest = hashlib.sha256(
-            f"{row['project']}\0{row['alias']}".encode()
-        ).hexdigest()
-        try:
-            stat = (Path(state) / f"agy-{digest}.lock").stat()
-        except FileNotFoundError:
-            continue
-        pid = locks.get((os.major(stat.st_dev), os.minor(stat.st_dev), stat.st_ino))
+        pid = alias_lock_owner(state, "agy", row["project"], row["alias"], locks)
         info = process_info(pid, proc) if pid else None
         runtime = agy_runtime(pid, proc) if info else None
         if runtime:

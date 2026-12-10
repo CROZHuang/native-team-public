@@ -16,6 +16,7 @@ from .availability import member_progress
 from .workbench_workflow import workflow_history
 from .quota_collector import collector_status
 from .quota_store import shared_claude_account, claude_display_sources
+from .recovery import inbox_waits
 
 PAGE_SIZE = 50
 SECTIONS = {
@@ -300,6 +301,12 @@ def team_detail(state, identity):
                 (identity,),
             )
         ]
+        waits = {}
+        if result["state"] not in {"done", "cancelled"}:
+            try:
+                waits = inbox_waits(db, Path(state))
+            except OSError:
+                pass  # no local process table: the page says nothing about waits
         for member in result["members"]:
             actor = member.pop("member_id")
             member.update(
@@ -313,6 +320,9 @@ def team_detail(state, identity):
             )
             if result["state"] not in {"done", "cancelled"}:
                 member.update(member_progress(db, identity, actor, now=stamp))
+                if actor in waits:
+                    # Inbox waits found inside this session's own client process.
+                    member["waiting"]["inbox_waits"] = waits[actor]
         result["task_counts"] = {
             row[0]: row[1]
             for row in db.execute(

@@ -1,3 +1,4 @@
+import json
 import re
 import time
 from contextlib import closing
@@ -1043,12 +1044,19 @@ class QuotaHoldTests(QuotaFixture):
         with closing(self.store.connect()) as db:
             return read_availability(db, self.members[alias], now=now).get("quota_hold")
 
-    def posture(self):
+    def posture(self, alias="agy2"):
         with closing(self.store.connect()) as db:
             return db.execute(
                 "SELECT posture FROM native_quota_policy WHERE member_id=?",
-                (self.members["agy2"],),
+                (self.members[alias],),
             ).fetchone()["posture"]
+
+    def partial(self, now, *, five_reset):
+        """agy1's own reading never carries the weekly window's remainder."""
+        self.ingest("agy1", None, now=now, windows=[
+            {"bucket": "gemini-5h", "remaining": 80, "resets_at": five_reset},
+            {"bucket": "gemini-weekly", "remaining": None, "resets_at": None},
+        ])
 
     def test_the_grace_matches_recovery(self):
         self.assertEqual(HOLD_GRACE_SECONDS, RESET_GRACE)
@@ -1234,6 +1242,139 @@ class QuotaHoldTests(QuotaFixture):
         self.reconcile(T + 1200)
         self.assertEqual(self.posture(), "conserve")
         self.assertEqual(len(self.notices()), 2)
+
+    def test_a_normal_that_never_reread_the_low_window_is_not_a_recovery(self):
+        # Live 12-09: claude-academia's own status line omits the five-hour window, so it
+        # read "normal" whenever the sibling reporting 3% went quiet for five minutes, and
+        # was announced "→ conserve" four times in two hours on that one window.
+        T, H = self.T, self.H
+        five, weekly = T + 4 * H, T + 50 * H
+        self.partial(T, five_reset=five)
+        self.reading(T, 80, 5, five_reset=five, weekly_reset=weekly)
+        self.reconcile(T)
+        self.assertEqual(self.posture("agy1"), "conserve")
+        self.assertEqual(len(self.notices()), 1)  # one notice names both sessions
+        for step in (1, 2, 3):
+            quiet = T + step * 1000  # agy2 has been silent for longer than FRESH_SECONDS
+            self.partial(quiet, five_reset=five)
+            self.reconcile(quiet)
+            self.assertEqual(self.posture("agy1"), "normal")
+            back = quiet + 400
+            self.partial(back, five_reset=five)
+            self.reading(back, 80, 5, five_reset=five, weekly_reset=weekly)
+            self.reconcile(back)
+            self.assertEqual(self.posture("agy1"), "conserve")
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_the_kept_episode_still_ends_when_the_low_window_resets(self):
+        T, H = self.T, self.H
+        five, weekly = T + 40 * H, T + 3 * H
+        self.partial(T, five_reset=five)
+        self.reading(T, 80, 5, five_reset=five, weekly_reset=weekly)
+        self.reconcile(T)
+        self.partial(T + 1000, five_reset=five)
+        self.reconcile(T + 1000)
+        self.assertEqual(self.posture("agy1"), "normal")  # the notice mark survives this
+        after = weekly + 60  # the window that was low has reset; it is low again later
+        self.partial(after, five_reset=five)
+        self.reading(after, 80, 5, five_reset=five, weekly_reset=after + 160 * H)
+        self.reconcile(after)
+        self.assertEqual(self.posture("agy1"), "conserve")
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_a_sibling_rereading_the_low_window_as_recovered_ends_the_episode(self):
+        T, H = self.T, self.H
+        five, weekly = T + 4 * H, T + 50 * H
+        self.partial(T, five_reset=five)
+        self.reading(T, 80, 5, five_reset=five, weekly_reset=weekly)
+        self.reconcile(T)
+        self.partial(T + 400, five_reset=five)
+        self.reading(T + 400, 80, 60, five_reset=five, weekly_reset=weekly)  # refilled
+        self.reconcile(T + 400)
+        self.assertEqual(self.posture("agy1"), "normal")
+        self.partial(T + 800, five_reset=five)
+        self.reading(T + 800, 80, 5, five_reset=five, weekly_reset=weekly)
+        self.reconcile(T + 800)
+        self.assertEqual(self.posture("agy1"), "conserve")
+        self.assertEqual(len(self.notices()), 2)  # a real recovery, then a new drop
+
+    def test_a_kept_episode_announced_without_an_end_takes_the_outstanding_reset(self):
+        # Review 12-10: a low window with no reset gives the announcement no end. Kept
+        # open by another window's older low reading, it would suppress for good unless a
+        # normal verdict happened to follow that window's reset.
+        T, H = self.T, self.H
+        five, weekly = T + 40 * H, T + 3 * H
+
+        def mark():
+            with closing(self.store.connect()) as db:
+                return tuple(db.execute(
+                    "SELECT notified_posture,notified_reset FROM native_quota_holds WHERE member_id=?",
+                    (self.members["agy1"],),
+                ).fetchone())
+
+        # agy1 reads its own five-hour window low with no reset; the sibling reads the
+        # weekly window low, with one.
+        self.ingest("agy1", None, now=T, windows=[
+            {"bucket": "gemini-5h", "remaining": 5, "resets_at": None},
+            {"bucket": "gemini-weekly", "remaining": None, "resets_at": None},
+        ])
+        self.reading(T, 80, 5, five_reset=five, weekly_reset=weekly)
+        self.reconcile(T)
+        self.assertEqual(mark(), ("conserve", None))
+        self.assertEqual(len(self.notices()), 1)
+        # Its five-hour window reads fine again and the sibling is quiet: normal, but the
+        # weekly window was never read again, so the episode stays open, now with an end.
+        self.partial(T + 1000, five_reset=five)
+        self.reconcile(T + 1000)
+        self.assertEqual(self.posture("agy1"), "normal")
+        self.assertEqual(mark(), ("conserve", weekly))
+        self.partial(T + 1400, five_reset=five)
+        self.reading(T + 1400, 80, 5, five_reset=five, weekly_reset=weekly)
+        self.reconcile(T + 1400)
+        self.assertEqual(self.posture("agy1"), "conserve")
+        self.assertEqual(len(self.notices()), 1)  # before that reset: the same episode
+        self.partial(T + 2400, five_reset=five)
+        self.reconcile(T + 2400)
+        self.assertEqual(self.posture("agy1"), "normal")
+        # Nothing is read between the reset and the next low reading.
+        after = weekly + 60
+        self.partial(after, five_reset=five)
+        self.reading(after, 80, 5, five_reset=five, weekly_reset=after + 160 * H)
+        self.reconcile(after)
+        self.assertEqual(self.posture("agy1"), "conserve")
+        self.assertEqual(len(self.notices()), 2)  # a new window: news again
+
+    def test_which_readings_keep_a_low_window_outstanding(self):
+        T, H = self.T, self.H
+        me = {"provider": "agy", "model": "Gemini 4 Neon"}
+
+        def source(at, remaining, *, reset=T + 9 * H, model="Gemini 4 Neon", bucket="gemini-weekly"):
+            window = {"bucket": bucket, "remaining": remaining, "resets_at": reset}
+            return {
+                "provider": "agy", "model": model, "observed_at": at,
+                "snapshot": json.dumps({"windows": [window]}),
+            }
+
+        def outstanding(*sources, now=T + 2 * H):
+            return self.quota._low_window_until(me, list(sources), now, 7)
+
+        low = source(T, 5)
+        self.assertEqual(outstanding(low), T + 9 * H)  # two hours old, its reset still ahead
+        # Two low windows: the later reset is when the account stops being low.
+        self.assertEqual(
+            outstanding(low, source(T, 5, bucket="gemini-5h", reset=T + 12 * H)), T + 12 * H
+        )
+        self.assertFalse(outstanding(low, now=T + 9 * H))  # the window has reset
+        self.assertFalse(outstanding(low, source(T + H, 60)))  # read again: refilled
+        self.assertTrue(outstanding(source(T + H, 60), source(T + H + 1, 6)))  # newest wins
+        self.assertTrue(outstanding(source(T, 60), source(T, 5)))  # a tie: the lower value
+        self.assertFalse(outstanding(source(T, 8)))  # above the line
+        self.assertFalse(outstanding(source(T, None)))  # no remainder reported
+        self.assertFalse(outstanding(source(T, 5, reset=None)))  # no reset horizon
+        self.assertFalse(outstanding(source(T + 3 * H, 5)))  # dated after this verdict
+        # A window that does not bind this member, or that its reporter does not use.
+        self.assertFalse(outstanding(source(T, 5, bucket="3p-weekly", model="Claude Opus")))
+        self.assertFalse(outstanding(source(T, 5, model="Claude Opus")))
 
     def test_a_new_reset_window_is_announced_again(self):
         T, H = self.T, self.H

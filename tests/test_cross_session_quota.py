@@ -379,6 +379,64 @@ class CrossSessionQuotaTests(PeerFixture):
         )
         self.assertIsNotNone(team2)
 
+    @unittest.skipUnless(os.name == "posix", "the Claude status-line capture is POSIX only")
+    def test_a_claude_lane_whose_status_line_omits_the_low_window_is_announced_once(self):
+        # Live 12-09: claude-academia's status line carried no five-hour window. With the
+        # sibling that reported 3% fresh it was "conserve"; five minutes after that sibling
+        # went quiet its own reading said "normal", which ended the announced episode, and
+        # the sibling's next repaint announced it again: four notices in two hours.
+        self._write_machine_claude()
+        sessions = {alias: str(uuid.uuid4()) for alias in ("claude-history", "claude-rules")}
+        lanes = {
+            alias: self.store.join("claude", alias, self.root, session)["id"]
+            for alias, session in sessions.items()
+        }
+        self.peers.create(
+            self.members["agy1"], "Claude team", "Shared quota", ["agy1", *sessions], "claude-pair"
+        )
+        collector = QuotaCollector(self.store)
+        five, week = self.now + 3600, self.now + 3 * 86400
+
+        def paint(alias, now):
+            limits = {"seven_day": {"used_percentage": 50, "resets_at": week}}
+            if alias == "claude-history":  # only this lane reports the five-hour window
+                limits["five_hour"] = {"used_percentage": 97, "resets_at": five}
+            capture_claude(
+                {"session_id": sessions[alias], "model": {"id": "claude-opus-5"}, "rate_limits": limits},
+                self.store.state,
+                now=now,
+            )
+
+        def settle(now):
+            collector.collect_claude()
+            self.quota.reconcile(now=now, threshold=7, include_claude=True)
+            with closing(self.store.connect()) as db:
+                return db.execute(
+                    "SELECT posture FROM native_quota_policy WHERE member_id=?",
+                    (lanes["claude-rules"],),
+                ).fetchone()["posture"]
+
+        def notices():
+            with closing(self.store.connect()) as db:
+                return db.execute(
+                    "SELECT count(*) FROM peer_messages WHERE kind='quota'"
+                ).fetchone()[0]
+
+        t0 = self.now - 5000
+        paint("claude-history", t0)
+        paint("claude-rules", t0)
+        self.assertEqual(settle(t0 + 1), "conserve")
+        self.assertEqual(notices(), 1)  # one notice names both lanes
+        for step in (1, 2, 3):
+            quiet = t0 + step * 1000  # claude-history has not repainted for over five minutes
+            paint("claude-rules", quiet)
+            self.assertEqual(settle(quiet + 1), "normal")
+            back = quiet + 400
+            paint("claude-history", back)
+            paint("claude-rules", back)
+            self.assertEqual(settle(back + 1), "conserve")
+        self.assertEqual(notices(), 1)
+
     def test_dynamic_resets_at_tracking_and_outbox_premature_wake_guard(self):
         key = (self.directory / "identity.key").read_bytes()
         acct = pseudonym(key, "codex-account", "codex-acct")

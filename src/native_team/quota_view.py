@@ -8,7 +8,13 @@ from .claude_quota import VISIBLE_MEMBERS
 from .inspection import readonly_snapshot
 from .quota_collector import collector_status
 from .quota_store import native_member_view, shared_claude_account
-from .recovery import agy_lock_held, agy_watches, read_recovery
+from .recovery import (
+    agy_lock_held,
+    agy_watches,
+    alias_lock_held,
+    claude_watches,
+    read_recovery,
+)
 from .schema import available
 
 
@@ -28,6 +34,10 @@ def quota_overview(state):
             live_watches = agy_watches(db, Path(state))
         except OSError:
             live_watches = None
+        try:
+            claude_live = claude_watches(db, Path(state))
+        except OSError:
+            claude_live = None  # no process table here: say nothing about Claude waits
         members = db.execute(
             f"""SELECT m.id,m.alias,m.provider,m.project FROM members m
                 WHERE {VISIBLE_MEMBERS} ORDER BY m.provider,m.alias"""
@@ -35,7 +45,19 @@ def quota_overview(state):
         for row in members:
             actor = row["id"]
             is_agy = row["provider"] == "agy"
-            if not is_agy:
+            if row["provider"] == "claude":
+                # Claude has no recovery mode. A count is given only for a lane whose
+                # own client process was found; a connected lane that could not be
+                # tied to one is unknown, and a closed lane is not mentioned.
+                if claude_live is None:
+                    watches = None
+                elif actor in claude_live["visible"]:
+                    watches = {"inbox": len(claude_live["inbox"].get(actor, []))}
+                elif alias_lock_held(state, "claude", row["project"], row["alias"]):
+                    watches = {"inbox": None}
+                else:
+                    watches = None
+            elif not is_agy:
                 watches = None
             elif live_watches is None:
                 watches = {"recovery": None, "inbox": None}

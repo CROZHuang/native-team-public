@@ -1210,13 +1210,26 @@ class QuotaStore:
                             stamp,
                         )
                 elif holds and posture == "normal":
-                    # Only an unknown spell is transparent: a real recovery ends the
-                    # announced episode, so a later drop in the same window is news again.
-                    db.execute(
-                        """UPDATE native_quota_holds SET notified_posture='normal',notified_reset=NULL,updated=?
-                        WHERE member_id=? AND notified_posture IS NOT NULL AND notified_posture<>'normal'""",
-                        (stamp, row["member_id"]),
-                    )
+                    low_until = self._low_window_until(row, related, stamp, threshold)
+                    if low_until is None:
+                        # Only an unknown spell is transparent: a real recovery ends the
+                        # announced episode, so a later drop in the same window is news again.
+                        db.execute(
+                            """UPDATE native_quota_holds SET notified_posture='normal',notified_reset=NULL,updated=?
+                            WHERE member_id=? AND notified_posture IS NOT NULL AND notified_posture<>'normal'""",
+                            (stamp, row["member_id"]),
+                        )
+                    else:
+                        # A verdict that merely lacks the low window is not a recovery: the
+                        # announced episode stays open. One announced without an end (a low
+                        # window with no reset) takes the outstanding window's reset, or
+                        # nothing but a later normal verdict could ever end it.
+                        db.execute(
+                            """UPDATE native_quota_holds SET notified_reset=?,updated=?
+                            WHERE member_id=? AND notified_posture IS NOT NULL
+                            AND notified_posture<>'normal' AND notified_reset IS NULL""",
+                            (low_until, stamp, row["member_id"]),
+                        )
             if holds:
                 self._sync_quota_holds(db, rows, stamp, critical)
             self._sync_dynamic_hold_resets(db, rows, stamp, threshold)
@@ -1250,6 +1263,45 @@ class QuotaStore:
         if low and all(finite(r) and r > 0 for r in resets):
             return max(resets)
         return None
+
+    @staticmethod
+    def _low_window_until(row, related, stamp, threshold):
+        """Until when the account's latest word on this member's windows is still low.
+
+        The latest reset among the windows still low, or None when none is.
+
+        A reading leaves the verdict when it ages, but the window it described has not
+        refilled. So each window follows its newest reading with a known remainder, at any
+        age, while that reading's reset is still ahead; at equal times the lower value
+        counts. Only readings the verdict itself would accept are used: the window applies
+        to the reporting session's model and to this member's.
+
+        Live 12-09: a session whose own status line omits the five-hour window read
+        "normal" each time the sibling reporting 3% went quiet for five minutes, and was
+        announced "→ conserve" four times in two hours on that one window.
+        """
+        latest = {}
+        for source in related:
+            for w in json.loads(source["snapshot"]).get("windows") or []:
+                at = w.get("observed_at", source["observed_at"])
+                reset = w.get("resets_at")
+                if (
+                    not finite(w.get("remaining"))
+                    or not finite(at)
+                    or at > stamp
+                    or not finite(reset)
+                    or reset <= stamp
+                    or not applicable(w, source["provider"], source["model"])
+                    or not applicable(w, row["provider"], row["model"])
+                ):
+                    continue
+                held = latest.get(w["bucket"])
+                if held is None or (at, -w["remaining"]) > (held[0], -held[1]):
+                    latest[w["bucket"]] = (at, w["remaining"], reset)
+        return max(
+            (reset for _, remaining, reset in latest.values() if remaining <= threshold),
+            default=None,
+        )
 
     @staticmethod
     def _already_announced(db, member_id, posture, stamp):

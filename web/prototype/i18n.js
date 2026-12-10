@@ -195,6 +195,7 @@
     "快照不是实时余额，也不为会话预留额度；多个窗口可能共享同一账户，不能把数字相加。重置时间仅供参考，不会自动解除冷却。": "Snapshots show past balances and do not reserve quota. Windows can share one account, so their balances cannot be added. A reset estimate alone does not lift a cooldown.",
     "{0} 条重要消息未读取，最早已等 {1}": "Important unread messages: {0}. Longest wait: {1}",
     "{0} 项任务待接手或评审，最早已等 {1}": "Tasks awaiting pickup or review: {0}. Longest wait: {1}",
+    "未发现这个会话的收件箱等待进程，这些消息不会唤醒它（会话正在执行回合时属正常）": "No inbox wait is running in this session, so these messages will not wake it (normal while it is mid-turn)",
     "程序采集的原生额度状态，无需模型上报；到期仍需新的恢复证据。": "Collected from the native client. Recovery requires a fresh observation after the reset time.",
     "这是成员或用户登记的信息，不是服务商配额查询；到期不代表额度已恢复。": "Reported by a member or user. The provider balance and recovery at reset time are unverified.",
     "未记录额度限制": "No quota limit recorded",

@@ -146,6 +146,27 @@ class WorkbenchReadTests(WorkbenchFixture):
         self.assertFalse(workflow["truncated"])
         self.assertEqual(self.dump(), before)
 
+    def test_inbox_wait_evidence_is_shown_only_for_members_it_covers(self):
+        from unittest.mock import patch
+
+        agy1, code2 = self.members["agy1"], self.members["code2"]
+        waits = "native_team.workbench_data.inbox_waits"
+        before = self.dump()
+        with patch(waits, return_value={agy1: 0, self.members["agy2"]: 2}):
+            members = {
+                m["alias"]: m["waiting"]
+                for m in team_detail(self.store.state, self.team["id"])["members"]
+            }
+        self.assertEqual(members["agy1"]["inbox_waits"], 0)
+        self.assertEqual(members["agy2"]["inbox_waits"], 2)
+        self.assertNotIn("inbox_waits", members["code2"])  # no evidence is not zero
+        self.assertIn(code2, self.members.values())
+        # Where local processes cannot be inspected the page says nothing about waits.
+        with patch(waits, side_effect=OSError("no process table")):
+            members = team_detail(self.store.state, self.team["id"])["members"]
+        self.assertTrue(all("inbox_waits" not in m["waiting"] for m in members))
+        self.assertEqual(self.dump(), before)
+
     def test_workflow_bounds_history_and_reports_unreadable_snapshot_without_guessing(
         self,
     ):

@@ -84,6 +84,21 @@ def _expired(availability):
     ) + " 到期，待原生读数确认"
 
 
+def _print_claude_watch(watches, lead):
+    """One line on a connected Claude lane's inbox wait, from local process evidence."""
+    if watches is None:
+        return
+    if watches["inbox"] is None:
+        print(lead + "监听任务：未知（未能识别这个会话的客户端进程；不推断为 0）")
+    elif watches["inbox"]:
+        print(lead + f"监听任务：收件箱等待 {watches['inbox']}")
+    else:
+        print(
+            lead
+            + "监听任务：收件箱等待 0（若会话正在执行回合则属正常；若已空闲则需在原窗口补挂 --mode actionable）"
+        )
+
+
 def _print_claude_windows(windows):
     from .claude_quota import WINDOWS
 
@@ -363,11 +378,25 @@ def main():
                             for member in value["members"]
                             if member["alias"] in shared["members"]
                         }
+                    # Each connected lane's inbox wait belongs with the shared block.
+                    for member in value["members"]:
+                        if (
+                            member["provider"] == "claude"
+                            and (member["project"], member["alias"]) in shared_members
+                        ):
+                            _print_claude_watch(
+                                member.get("watches"), f"    {member['alias']} "
+                            )
                 for member in value["members"]:
                     data = member["native_quota"]
                     availability = member["availability"]
                     recovery = member.get("recovery")
                     watches = member.get("watches")
+                    claude_watch = None
+                    if member["provider"] == "claude":
+                        # A Claude lane has only an inbox wait; the lines further down
+                        # describe agy's recovery and inbox watches.
+                        claude_watch, watches = watches, None
                     if (
                         member["provider"] == "claude"
                         and (member["project"], member["alias"]) in shared_members
@@ -420,6 +449,7 @@ def main():
                                 "unknown": "待确认",
                             }.get(posture, posture)
                         )
+                    _print_claude_watch(claude_watch, "    ")
                     if recovery:
                         print("    自动续跑：" + recovery["detail"])
                     elif explicit_hold and watches is not None:

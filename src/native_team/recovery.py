@@ -18,7 +18,7 @@ from .checkouts import project_path
 from .availability import read_availability
 from .peers import PeerStore
 from .quota_capture import process_info
-from .quota_native import enrolled_agy_runtimes
+from .quota_native import enrolled_agy_runtimes, enrolled_claude_clients
 from .quota_store import FRESH_SECONDS, RECORDER, applicable, current_blocking
 from .schema import has_recovery
 from .startup import console_entry
@@ -49,10 +49,15 @@ def process_instance(pid=None, proc=Path("/proc")):
 
 def agy_lock_held(state, project, alias):
     """Return True if an agy alias lock is actively held, False if unlocked, None if unreadable."""
+    return alias_lock_held(state, "agy", project, alias)
+
+
+def alias_lock_held(state, provider, project, alias):
+    """Whether a live MCP connection holds this agy or Claude alias: True, False, or None if unreadable."""
     if fcntl is None:
         return None
     digest = hashlib.sha256(f"{project}\0{alias}".encode()).hexdigest()
-    path = Path(state) / f"agy-{digest}.lock"
+    path = Path(state) / f"{provider}-{digest}.lock"
     try:
         with path.open("rb") as handle:
             try:
@@ -79,9 +84,46 @@ def agy_watches(db, state, proc=Path("/proc")):
     roots = {
         int(key.split(":")[1]): value["member_id"] for key, value in runtimes.items()
     }
+    return _watches(db, state, roots, proc)
+
+
+def claude_watches(db, state, proc=Path("/proc")):
+    """Live inbox waits inside each enrolled Claude Code session, found as for agy.
+
+    Claude has no recovery mode, so only "inbox" can be filled. "visible" lists the lanes
+    whose client process was found: for any other lane a count would be a guess.
+    """
+    roots = enrolled_claude_clients(db, state, proc)
+    if not roots:
+        return {"recovery": {}, "inbox": {}, "visible": set()}
+    return _watches(db, state, roots, proc)
+
+
+def inbox_waits(db, state, proc=Path("/proc")):
+    """How many inbox waits run inside each connected agy or Claude session: {member: count}.
+
+    Only a session whose own client process was found is listed; for any other member a
+    count would be a guess, and a closed session is not reported at all. Raises OSError
+    where local processes cannot be inspected.
+    """
+    roots = {
+        int(key.split(":")[1]): value["member_id"]
+        for key, value in enrolled_agy_runtimes(db, state, proc).items()
+    }
+    roots.update(enrolled_claude_clients(db, state, proc))
+    if not roots:
+        return {}
+    found = _watches(db, state, roots, proc)
+    return {member: len(found["inbox"].get(member, [])) for member in found["visible"]}
+
+
+def _watches(db, state, roots, proc):
+    """Waits among the descendants of each member's own client process (roots: {pid: member})."""
     members = {
         r["id"]: r
-        for r in db.execute("SELECT id,alias,project FROM members WHERE provider='agy'")
+        for r in db.execute(
+            "SELECT id,alias,project FROM members WHERE provider IN ('agy','claude')"
+        )
     }
     executable = console_entry().resolve()
     infos = {}

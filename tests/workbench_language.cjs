@@ -13,6 +13,7 @@ const team = {
   id: "test", name: "待评审", project: "/sample", purpose: "A sample", state: "active", read_at: 1700000000,
   members: [{
     alias: "sample", provider: "codex", state: "active",
+    waiting: { unreceived_messages: 2, message_age_seconds: 600, pending_tasks: 0, inbox_waits: 0 },
     availability: { recorded: true, held: false, resume_due: false, status: "ready", posture: "normal", recorded_by: "native quota monitor" },
     native_quota: {
       provider: "codex", association: "verified", observed_at: 1700000000,
@@ -78,6 +79,24 @@ test("switch workbench language and preserve original records and route", async 
     await page.locator(".attention-strip").getByText("Members with active quota alerts: 1. Team work and context are retained.").waitFor();
     await page.locator(".availability-label").getByText(/^Weekly quota reserve · expected reset at /).waitFor();
     assert.equal((await page.locator("#panel-overview").textContent()).includes("12%"), false);
+    // Messages wait and no inbox wait runs in the session: the page says they will not wake it.
+    // With a wait running, with no evidence, or with nothing unread, it says nothing of the kind.
+    const unwoken = "No inbox wait is running in this session, so these messages will not wake it (normal while it is mid-turn)";
+    const waitingText = async () => {
+      await page.getByRole("tabpanel").getByRole("heading", { name: "Member workstreams", exact: true }).waitFor();
+      return (await page.locator(".waiting-label").allTextContents()).join(" ");
+    };
+    assert.ok((await waitingText()).includes("Important unread messages: 2"));
+    assert.ok((await waitingText()).includes(unwoken));
+    for (const waiting of [{ inbox_waits: 1 }, { inbox_waits: undefined }, { inbox_waits: 0, unreceived_messages: 0 }]) {
+      const before = team.members[0].waiting;
+      team.members[0].waiting = { ...before, ...waiting };
+      await page.reload();
+      assert.equal((await waitingText()).includes("No inbox wait"), false, JSON.stringify(waiting));
+      team.members[0].waiting = before;
+    }
+    await page.reload();
+    assert.ok((await waitingText()).includes(unwoken));
     await page.getByRole("button", { name: "View quota alert" }).click();
     await page.getByRole("dialog").getByRole("heading", { name: "Quota alert status" }).waitFor();
     await page.getByRole("button", { name: "Close details" }).click();

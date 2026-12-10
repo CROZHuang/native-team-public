@@ -148,7 +148,7 @@ def register(mcp, peers, actor):
         changes: dict | None = None,
         unverified: list[str] | None = None,
     ) -> dict:
-        """Current executor preserves evidence for independent review. A matching late result is allowed while inactive."""
+        """Current executor reports once per claim, preserving evidence for independent review. blocked=True means only that you could not do the work (no access, missing input, out of quota). Finished work whose result is bad news (tests fail, the bug is real) is a normal report: findings go in result, anything you did not check in unverified. A matching late result is allowed while inactive."""
         who = current()
         return with_alert(
             who,

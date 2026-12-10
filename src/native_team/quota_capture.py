@@ -37,15 +37,17 @@ def read_json(path, limit=131072):
 
 
 def process_info(pid, proc=Path("/proc")):
+    # Plain string paths: a scan of every process runs this once per process.
     try:
-        path = proc / str(pid)
-        stat = (path / "stat").read_text()
+        base = f"{proc}/{pid}"
+        with open(base + "/stat") as stream:
+            stat = stream.read()
         fields = stat[stat.rindex(")") + 2 :].split()
         return {
             "pid": int(pid),
             "parent": int(fields[1]),
             "start": fields[19],
-            "exe": Path(os.readlink(path / "exe")).name,
+            "exe": os.path.basename(os.readlink(base + "/exe")),
         }
     except (OSError, ValueError, IndexError):
         return None
@@ -71,6 +73,37 @@ def agy_runtime(pid=None, proc=Path("/proc")):
         return None
     boot = (proc / "sys/kernel/random/boot_id").read_text().strip()
     return f"{boot}:{found['pid']}:{found['start']}"
+
+
+def claude_client(pid, proc=Path("/proc")):
+    """The Claude Code process a lane's MCP server runs under, as process_info, or None.
+
+    Only each ancestor's executable link is read, never its command line, which can hold
+    a prompt. The native installer runs .../claude/versions/<version>, other packages a
+    binary named claude; a still-running version that an update removed keeps its name.
+    An npm install runs under node, which counts only as the MCP server's direct parent.
+    """
+    info, direct = process_info(pid, proc), True
+    for _ in range(24):
+        if info is None or info["parent"] <= 1 or info["parent"] == info["pid"]:
+            return None
+        info = process_info(info["parent"], proc)
+        if info is None:
+            return None
+        try:
+            target = Path(
+                os.readlink(proc / str(info["pid"]) / "exe").removesuffix(" (deleted)")
+            )
+        except OSError:
+            return None
+        if (
+            target.name == "claude"
+            or (target.parent.name, target.parent.parent.name) == ("versions", "claude")
+            or (direct and target.name == "node")
+        ):
+            return info
+        direct = False
+    return None
 
 
 def pseudonym(key, kind, value):

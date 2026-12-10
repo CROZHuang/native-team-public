@@ -401,6 +401,8 @@
     if (!waiting) return [];
     const lines = [];
     if (waiting.unreceived_messages) lines.push(t("{0} 条重要消息未读取，最早已等 {1}", waiting.unreceived_messages, age(waiting.message_age_seconds)));
+    // Shown only with unread messages: a session in the middle of a turn has no wait either.
+    if (waiting.unreceived_messages && waiting.inbox_waits === 0) lines.push(t("未发现这个会话的收件箱等待进程，这些消息不会唤醒它（会话正在执行回合时属正常）"));
     if (waiting.pending_tasks) lines.push(t("{0} 项任务待接手或评审，最早已等 {1}", waiting.pending_tasks, age(waiting.task_age_seconds)));
     return lines;
   }
