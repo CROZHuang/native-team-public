@@ -182,6 +182,8 @@
     "没有剩余额度观测记录。": "No remaining-quota observations recorded.",
     "账户": "Account",
     "模型": "Model",
+    "模型：{0}": "Model: {0}",
+    "原生客户端于 {0} 报告": "reported by the native client at {0}",
     "用量窗口": "Usage window",
     "未提供余额": "Balance unavailable",
     "快照已失效 · 当前余额未知；历史观测：": "Expired snapshot · current balance unknown. Last observation: ",

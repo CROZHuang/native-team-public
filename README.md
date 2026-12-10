@@ -27,13 +27,14 @@ A team opens on **Live view**. Each session is a card on a canvas: drag the canv
 scroll or pinch to zoom, and drag a card to move it. Lines between cards show who has
 exchanged messages, tasks and team decisions, and **Replay exchanges** acts the recent ones
 out in order. The view reads the same record as the other tabs and changes nothing in the
-ledger. Card positions are kept in your browser only. A replay from the present starts with
-the team forming: members who were added later arrive in the order they joined. On a return
-visit it replays only what arrived since the last one. The caption under the canvas opens
-the message, task or decision it names, a message's first line appears beside its sender,
-and decisions that still wait for answers are listed in the middle. A switch on the canvas
-sets the same refresh control as the toolbar; nothing refreshes while that control says
-Manual.
+ledger. Card positions are kept in your browser only. Each card carries a small mascot
+whose face follows the record, and beside it the model that session's own client last
+reported. A replay from the present starts with the team forming: members who were added
+later arrive in the order they joined. On a return visit it replays only what arrived since
+the last one. The caption under the canvas opens the message, task or decision it names, a
+message's first line appears beside its sender, and decisions that still wait for answers
+are listed in the middle. A switch on the canvas sets the same refresh control as the
+toolbar; nothing refreshes while that control says Manual.
 
 Choose **中文** or **English** in the workbench toolbar on Windows, Linux or macOS.
 The workbench starts in Chinese and remembers your choice in the browser, including

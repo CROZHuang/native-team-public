@@ -369,12 +369,23 @@
     return null;
   }
 
+  // The model is what the session's own native client last reported; the page never guesses one.
+  function memberModel(member) {
+    return String(member.native_quota?.model || "").trim();
+  }
+
+  function memberModelLine(member) {
+    const model = memberModel(member), at = member.native_quota?.observed_at;
+    if (!model) return "";
+    return `<p class="detail-model"><strong>${t("模型")}</strong><span>${esc(model)}</span>${Number.isFinite(at) ? `<span class="muted">${esc(t("原生客户端于 {0} 报告", source.date(at)))}</span>` : ""}</p>`;
+  }
+
   function memberRows(item) {
     return item.members.map((member) => {
       const alertLabel = !closed(item) ? availabilityLabel(member, item) : "";
       return `
       <button class="member-row" type="button" data-detail="member" data-id="${esc(member.id)}">
-        <span class="member-identity">${providerAvatar(member.provider)}<span><strong>${esc(member.id)}</strong><span class="provider">${esc(providerLabel(member.provider))}<span>${closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : t("已登记")}</span></span></span></span>
+        <span class="member-identity">${providerAvatar(member.provider)}<span><strong>${esc(member.id)}</strong><span class="provider">${esc(providerLabel(member.provider))}${memberModel(member) ? `<span class="member-model" title="${esc(t("模型：{0}", memberModel(member)))}">${esc(memberModel(member))}</span>` : ""}<span>${closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : t("已登记")}</span></span></span></span>
         <span class="member-work"><strong>${esc(member.lane)}</strong><span>${esc(member.current)}</span>${alertLabel ? `<span class="availability-label">${esc(alertLabel)}</span>` : ""}</span>
         <span class="member-next"><span class="field-label">${t("下一步")}</span><span>${esc(member.next)}</span><span class="report-time">${t("记录于 {0}", esc(member.reported))}</span>${!closed(item) && waitingLines(member).length ? `<span class="waiting-label">${esc(waitingLines(member).join(t("；")))}</span>` : ""}</span>
       </button>`;
@@ -626,7 +637,7 @@
       const member = item.members.find((entry) => entry.id === id);
       if (!member) return;
       title = member.id; label = t("成员主线");
-      body = `<p class="detail-lead">${esc(providerLabel(member.provider))} · ${esc(member.lane)}</p><p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => w.alias + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
+      body = `<p class="detail-lead">${esc(providerLabel(member.provider))} · ${esc(member.lane)}</p>${memberModelLine(member)}<p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => w.alias + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
     } else if (kind === "decision") {
       const decision = item.decisions.find((entry) => entry.id === id);
       if (!decision) return;

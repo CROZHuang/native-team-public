@@ -27,7 +27,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     cursor: 0, playing: false, timer: 0, speed: 1, follow: false, seen: new Set(), queue: [],
     cam: { x: 0, y: 0, k: 1 }, camFrame: 0, resting: true, framed: false,
     pointers: new Map(), gesture: null, lit: "", whisper: 0, reserve: new Map(), hush: 0,
-    joins: new Map(), pending: null,
+    joins: new Map(), pending: null, seatsDrawn: "",
   };
   const $ = (selector) => view.root?.querySelector(selector);
   const $$ = (selector) => [...(view.root?.querySelectorAll(selector) || [])];
@@ -423,9 +423,12 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
             <path class="bot-mouth" d="M23.5 29.4q2.5 1.9 5 0"/>
           </g>
           <g class="bot-face face-working">
-            <rect class="bot-eye" x="17.4" y="23.2" width="6.2" height="2.7" rx="1.35"/>
-            <rect class="bot-eye" x="28.4" y="23.2" width="6.2" height="2.7" rx="1.35"/>
+            <g class="bot-scan">
+              <rect class="bot-eye" x="17.4" y="23.2" width="6.2" height="2.7" rx="1.35"/>
+              <rect class="bot-eye" x="28.4" y="23.2" width="6.2" height="2.7" rx="1.35"/>
+            </g>
             <path class="bot-mouth" d="M24 29.7h4"/>
+            <g class="bot-busy"><circle cx="38.6" cy="8.4" r="1.75"/><circle cx="43.6" cy="6.2" r="1.75"/><circle cx="48.6" cy="8.4" r="1.75"/></g>
           </g>
           <g class="bot-face face-review">
             <circle class="bot-eye" cx="20.2" cy="25" r="2.9"/><circle class="bot-spark" cx="19.3" cy="23.9" r=".95"/>
@@ -475,12 +478,14 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     // Only the quota monitor's own holds are about quota; a pause a member recorded is just a pause.
     const byQuota = Boolean(availability.quota_hold) || availability.recorded_by === "native quota monitor";
     const until = availability.quota_hold?.until || availability.resume_after || (byQuota ? member.native_quota?.policy?.resets_at : null);
+    // The model is the one this session's own client last reported; the page never guesses one.
+    const model = String(member.native_quota?.model || "").trim();
     const note = held
       ? (Number.isFinite(until) && until > 0 ? t("暂停到 {0}", clock(until)) : byQuota ? t("额度受限，暂停中") : t("已暂停"))
       : (availabilityLabel(member, view.item) || providerLabel(member.provider));
     const unread = member.waiting?.unreceived_messages || 0;
     return `<button type="button" class="seat${held ? " seat-held" : ""}${member.state === "inactive" ? " seat-off" : ""}" data-detail="member" data-id="${esc(member.id)}" data-seat="${esc(member.id)}" data-provider="${esc(String(member.provider || "").toLowerCase())}" data-mood="idle">
-      ${botMarkup(member.provider)}
+      ${botMarkup(member.provider)}${model ? `<span class="seat-model" title="${esc(t("模型：{0}", model))}">${esc(model)}</span>` : ""}
       <span class="seat-card">
         <span class="seat-head">${providerAvatar(member.provider)}<strong class="seat-name">${esc(member.id)}</strong>${unread ? `<span class="seat-unread" title="${esc(t("{0} 条消息还没读", unread))}">${unread}</span>` : ""}</span>
         <span class="seat-work">${esc(short(member.current, 80))}</span>
@@ -548,7 +553,12 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
 
   function drawSeats() {
     const box = $(".seats");
-    box.innerHTML = view.item.members.map(seatMarkup).join("");
+    const markup = view.item.members.map(seatMarkup).join("");
+    // Unchanged cards stay in place, so a refresh does not restart their mascots' motion.
+    if (view.seatsDrawn !== markup || !box.childElementCount) {
+      box.innerHTML = markup;
+      view.seatsDrawn = markup;
+    }
     box.querySelectorAll(".seat").forEach((seat) => moveTo(seat, placeOf(seat.dataset.seat), SEAT));
   }
 
@@ -566,12 +576,21 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     });
     const now = view.item.read_at || Date.now() / 1000;
     const group = $(".arcs");
-    group.replaceChildren();
-    stats.forEach((entry) => {
+    const specs = [...stats.values()].map((entry) => {
       const age = now - entry.last;
       const pace = age < 900 ? "fresh" : age < 6 * 3600 ? "recent" : age < 86400 ? "today" : "old";
-      const weight = Math.min(5, 1 + Math.round(Math.log2(entry.count + 1)));
-      const shape = arc(entry.from, entry.to);
+      return { entry, pace, weight: Math.min(5, 1 + Math.round(Math.log2(entry.count + 1))), shape: arc(entry.from, entry.to) };
+    });
+    // Unchanged lines stay in place, so a refresh does not restart their flow.
+    const sign = specs.map(({ entry, pace, weight, shape }) => [entry.from, entry.to, entry.type, entry.count, entry.last, pace, weight, shape.d].join("\u0001")).join("\u0002");
+    if (group.dataset.sign === sign && group.childElementCount === specs.length) {
+      hideAbsent();
+      paintLight();
+      return;
+    }
+    group.dataset.sign = sign;
+    group.replaceChildren();
+    specs.forEach(({ entry, pace, weight, shape }) => {
       const holder = svg("g", { class: "arc-group", "data-from": entry.from, "data-to": entry.to, "data-weight": weight, "data-type": entry.type });
       const path = svg("path", { d: shape.d, class: `arc arc-${entry.type} arc-${pace} arc-w${weight}`, "marker-end": `url(#stage-tip-${entry.type})` });
       const label = svg("title");
@@ -673,7 +692,20 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
 
   // Derive each bot's expression strictly from recorded state at the shown moment.
   // Present holds/postures never bleed onto a scrubbed historical moment.
+  // The record does not say whether a session is running. What it does say: who holds a task in
+  // progress, and who did something on the team just now (sent a message, moved a task or a
+  // decision, wrote their board). Either counts as being at work.
+  const BUSY_SECONDS = 300;
+  function recentlyActive() {
+    const now = view.item?.read_at || Date.now() / 1000, active = new Set();
+    const fresh = (at) => Number.isFinite(at) && now - at < BUSY_SECONDS;
+    view.events.forEach((event) => { if (fresh(event.at)) active.add(event.actor); });
+    (view.item?.members || []).forEach((member) => { if (fresh(member.reported_at)) active.add(member.id); });
+    return active;
+  }
+
   function drawMoods(held, live) {
+    const active = live ? recentlyActive() : new Set();
     const statesByAlias = new Map();
     held.forEach((entry) => {
       if (!entry.at) return;
@@ -693,7 +725,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
         else if (taskStatesHere?.has("blocked")) mood = "blocked";
         else if (availability.posture === "conserve") mood = "conserve";
         else if (taskStatesHere?.has("review")) mood = "review";
-        else if (taskStatesHere?.has("working")) mood = "working";
+        else if (taskStatesHere?.has("working") || active.has(alias)) mood = "working";
       } else if (taskStatesHere) {
         if (taskStatesHere.has("blocked")) mood = "blocked";
         else if (taskStatesHere.has("review")) mood = "review";
@@ -888,15 +920,17 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     requestAnimationFrame(step);
   }
 
-  // At rest, lines used in the last hours carry a faint spark now and then; busier lines
-  // more often. A team that has gone quiet stays still.
-  function whisper() {
+  // At rest a faint spark runs along a line now and then; busier lines more often. Lines used
+  // in the last hours come first. A team that has gone quiet still stirs, more slowly.
+  function whisper(slow = false) {
     clearTimeout(view.whisper);
     view.whisper = setTimeout(() => {
       if (!view.root?.isConnected || !$(".stage")) return;
       const quiet = !view.playing && !view.queue.length && !view.gesture && !view.root.hidden && !document.hidden
         && !calm.matches && view.cursor >= view.events.length && !$(".stage-dealing");
-      const lines = quiet ? $$(".arc-group").filter((group) => group.querySelector(".arc-fresh, .arc-recent")) : [];
+      const drawn = quiet ? $$(".arc-group:not(.arc-absent)") : [];
+      const warm = drawn.filter((group) => group.querySelector(".arc-fresh, .arc-recent"));
+      const lines = warm.length ? warm : drawn;
       const pool = lines.flatMap((group) => Array(Number(group.dataset.weight) || 1).fill(group));
       const group = pool[Math.floor(Math.random() * pool.length)];
       if (group) {
@@ -915,8 +949,8 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
         };
         requestAnimationFrame(step);
       }
-      whisper();
-    }, 900 + Math.random() * 1900);
+      whisper(quiet && !warm.length);
+    }, slow ? 2600 + Math.random() * 3000 : 900 + Math.random() * 1900);
   }
 
   function showEvent(index) {

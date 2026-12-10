@@ -112,8 +112,8 @@ const hop = (id, target_type, target_id, kind, state, actor, at, recipients) => 
 const liveTeam = {
   id: "live", name: "Live sample", project: "/sample", purpose: "A sample", state: "active", read_at: 1700000900,
   members: [
-    { alias: "ada", provider: "codex", state: "active", current: "Writing", availability: ready },
-    { alias: "ben", provider: "agy", state: "active", current: "Reviewing", availability: { ...hold, resume_after: null, recorded_by: "ben" } },
+    { alias: "ada", provider: "codex", state: "active", current: "Writing", availability: ready, native_quota: { provider: "codex", model: "gpt-sample-1", association: "unverified", observed_at: 1700000800, windows: [], policy: null } },
+    { alias: "ben", provider: "agy", state: "active", current: "Reviewing", availability: { ...hold, resume_after: null, recorded_by: "ben" }, native_quota: { provider: "agy", model: "Gem Sample (High)", association: "unverified", observed_at: 1700000800, windows: [], policy: null } },
     { alias: "cho", provider: "claude", state: "active", current: "Waiting", availability: { ...hold, resume_after: null, recorded_by: "native quota monitor" } }
   ],
   decisions: pageOf([{ id: "d2", topic: "Open question", proposal: "Should the sample wait?", state: "disputed", responses: [] }]),
@@ -164,6 +164,12 @@ test("live view shows the record and keeps a drag apart from a click", async () 
     assert.equal(await page.locator(".seat.seat-unjoined").count(), 0);
     // One line per direction that carried something: ada → ben, cho → ada, ada → cho.
     assert.equal(await page.locator(".arc-group").count(), 3);
+    // Lines are dashed whatever their age; with reduced motion they stand still.
+    assert.ok(await page.locator(".arc").evaluateAll(nodes => nodes.every(node => getComputedStyle(node).strokeDasharray !== "none" && getComputedStyle(node).animationName === "none")));
+    // A card names the model its session's own client last reported; cho's has reported none.
+    assert.equal(await page.locator('.seat[data-seat="ada"] .seat-model').textContent(), "gpt-sample-1");
+    assert.equal(await page.locator('.seat[data-seat="ben"] .seat-model').textContent(), "Gem Sample (High)");
+    assert.equal(await page.locator('.seat[data-seat="cho"] .seat-model').count(), 0);
     // A pause a member recorded is not a quota claim; only the monitor's hold is.
     assert.equal(await page.locator('.seat[data-seat="ben"] .seat-note').textContent(), "已暂停");
     assert.equal(await page.locator('.seat[data-seat="cho"] .seat-note').textContent(), "额度受限，暂停中");
@@ -340,6 +346,16 @@ test("an opening the reader never saw is not marked as seen", async () => {
     assert.equal(await mark(), seen);
     await page.locator(".stage:not(.stage-replaying)").waitFor({ timeout: 12000 });
     assert.equal(await mark(), last);
+    // An idle mascot drifts gently.
+    await page.locator(".seat-speaking, .seat-receiving").first().waitFor({ state: "detached" });
+    assert.equal(await page.locator('.seat[data-seat="ada"]').getAttribute("data-mood"), "idle");
+    assert.equal(await page.locator('.seat[data-seat="ada"] .bot-head').evaluate(node => getComputedStyle(node).animationName), "bot-float");
+    // The model is also named in the overview row and in the member's panel.
+    await page.getByRole("tab", { name: "工作进展" }).click();
+    assert.ok((await page.locator('.member-row[data-id="ada"]').textContent()).includes("gpt-sample-1"));
+    assert.equal(await page.locator('.member-row[data-id="cho"] .member-model').count(), 0);
+    await page.locator('.member-row[data-id="ada"]').click();
+    assert.equal((await page.locator(".detail-model").textContent()).includes("gpt-sample-1"), true);
     // Scrubbing straight to the present is seeing it: the mark moves and no opening follows.
     const second = await context.newPage();
     second.setDefaultTimeout(5000);
@@ -374,6 +390,50 @@ test("an opening the reader never saw is not marked as seen", async () => {
     if (await play.getAttribute("aria-pressed") !== "true") await play.click();
     await third.waitForFunction(() => Number(document.querySelector(".transport-scrub").value) > 1);
     assert.equal(await third.locator(".transport-scrub").inputValue(), String(events.length - 4));
+    const visit = async readAt => {
+      const fresh = await context.newPage();
+      fresh.setDefaultTimeout(5000);
+      fresh.on("pageerror", error => errors.push(error.message));
+      await fresh.addInitScript(mark => localStorage.setItem("native-team:stage-seen:v1", JSON.stringify({ live: mark })), last);
+      await fresh.route(url => url.pathname === "/api/teams/live", route => route.fulfill({ json: { ...liveTeam, read_at: readAt } }));
+      await fresh.goto("http://127.0.0.1:31236/");
+      await fresh.locator(".stage .seat").first().waitFor();
+      return fresh;
+    };
+    // A session that did something on the team a moment ago is shown at work: it bobs, its eyes
+    // scan and three dots run. A paused session sleeps whatever it did last.
+    const busy = await visit(1700000700);
+    await busy.locator('.seat[data-seat="ada"][data-mood="working"]').waitFor();
+    const look = seat => busy.locator(`.seat[data-seat="${seat}"]`).evaluate(node => ({
+      head: getComputedStyle(node.querySelector(".bot-head")).animationName,
+      scan: getComputedStyle(node.querySelector(".bot-scan")).animationName,
+      dots: getComputedStyle(node.querySelector(".face-working")).display !== "none" && getComputedStyle(node.querySelector(".bot-busy circle")).animationName,
+    }));
+    assert.deepEqual(await look("ada"), { head: "bot-work", scan: "bot-scan", dots: "bot-busy" });
+    assert.equal(await busy.locator('.seat[data-seat="ben"]').getAttribute("data-mood"), "sleeping");
+    assert.equal((await look("ben")).dots, false);
+    // Days later every line is still dashed and flowing, only slower, and a quiet team still stirs.
+    const later = await visit(1700500000);
+    const lines = await later.locator(".arc").evaluateAll(nodes => nodes.map(node => {
+      const style = getComputedStyle(node);
+      return [node.classList.contains("arc-old"), style.strokeDasharray !== "none", style.animationName].join();
+    }));
+    assert.ok(lines.length >= 3 && lines.every(line => line === "true,true,arc-flow"), lines.join(" | "));
+    const paces = await later.locator(".arc").first().evaluate(node => ["arc-fresh", "arc-recent", "arc-today", "arc-old"].map(pace => {
+      node.classList.remove("arc-fresh", "arc-recent", "arc-today", "arc-old");
+      node.classList.add(pace);
+      return parseFloat(getComputedStyle(node).animationDuration);
+    }));
+    assert.ok(paces[0] < paces[1] && paces[1] < paces[2] && paces[2] < paces[3], paces.join());
+    await later.locator(".flights .ghost").first().waitFor({ state: "attached", timeout: 9000 });
+    // A refresh that changes nothing leaves cards and lines in place, so their motion does not restart.
+    await later.evaluate(() => { document.querySelector(".arc").kept = true; document.querySelector(".seat").kept = true; });
+    await Promise.all([
+      later.waitForResponse(response => new URL(response.url()).pathname === "/api/teams/live"),
+      later.evaluate(() => document.querySelector("#refresh-button").click()),
+    ]);
+    await later.waitForTimeout(300);
+    assert.deepEqual(await later.evaluate(() => [document.querySelector(".arc").kept, document.querySelector(".seat").kept]), [true, true]);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
