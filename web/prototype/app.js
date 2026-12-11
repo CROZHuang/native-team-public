@@ -374,10 +374,14 @@
     return String(member.native_quota?.model || "").trim();
   }
 
-  function memberModelLine(member) {
-    const model = memberModel(member), at = member.native_quota?.observed_at;
-    if (!model) return "";
-    return `<p class="detail-model"><strong>${t("模型")}</strong><span>${esc(model)}</span>${Number.isFinite(at) ? `<span class="muted">${esc(t("原生客户端于 {0} 报告", source.date(at)))}</span>` : ""}</p>`;
+  // The current model, then the newest switches this team's record holds for the member.
+  function memberModelLine(member, item) {
+    // When the record keeps model history, the time is that model's last own reading.
+    const model = memberModel(member), at = member.native_quota?.model_at ?? member.native_quota?.observed_at;
+    const switches = (item?.workflow?.events || []).filter((event) => event.target_type === "model" && event.member === member.id).slice(-3).reverse();
+    const current = model ? `<p class="detail-model"><strong>${t("模型")}</strong><span>${esc(model)}</span>${Number.isFinite(at) ? `<span class="muted">${esc(t("原生客户端于 {0} 报告", source.date(at)))}</span>` : ""}</p>` : "";
+    const history = switches.length ? `<div class="detail-switches"><strong>${t("最近换模型")}</strong><ul>${switches.map((event) => `<li><time>${esc(source.date(event.at))}</time><span>${esc(t("{0} → {1}", event.previous, event.model))}</span></li>`).join("")}</ul></div>` : "";
+    return current + history;
   }
 
   function memberRows(item) {
@@ -639,7 +643,7 @@
       const member = item.members.find((entry) => entry.id === id);
       if (!member) return;
       title = member.id; label = t("成员主线");
-      body = `<p class="detail-lead">${esc(providerLabel(member.provider))} · ${esc(member.lane)}</p>${memberModelLine(member)}<p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => w.alias + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
+      body = `<p class="detail-lead">${esc(providerLabel(member.provider))} · ${esc(member.lane)}</p>${memberModelLine(member, item)}<p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => w.alias + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
     } else if (kind === "decision") {
       const decision = item.decisions.find((entry) => entry.id === id);
       if (!decision) return;

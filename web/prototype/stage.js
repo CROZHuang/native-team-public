@@ -84,6 +84,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
   // One event becomes at most a few hops: who handed what to whom. An empty "to" is the
   // middle of the field, where the team's shared results gather.
   function hops(event, roles) {
+    if (event.target_type === "model") return []; // a switch happens inside one seat
     if (event.target_type === "member") {
       return event.actor && event.actor !== event.member ? [{ from: event.actor, to: event.member, type: "member" }] : [];
     }
@@ -104,6 +105,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     if (event.target_type === "member") {
       return event.actor && event.actor !== event.member ? t("{0} 把 {1} 加入团队", who, event.member) : t("{0} 加入团队", event.member);
     }
+    if (event.target_type === "model") return t("{0} 把模型从 {1} 换成 {2}", event.member, event.previous, event.model);
     const entry = roles.get(event.target_id) || {};
     const others = (event.recipients || []).map((item) => item.alias).join(t("、"));
     if (event.target_type === "message") {
@@ -163,7 +165,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     const totals = { agreed: view.item.decision_counts?.agreed || 0, accepted: view.item.task_counts?.accepted || 0 };
     if (count >= view.events.length) return totals;
     // An arrival older than the loaded exchanges is a moment whose totals the page cannot know.
-    const firstTalk = view.events.findIndex((event) => event.target_type !== "member");
+    const firstTalk = view.events.findIndex(isExchange);
     if (view.item.workflow?.truncated && (firstTalk < 0 || count <= firstTalk)) return { agreed: null, accepted: null };
     const seen = { agreed: new Set(), accepted: new Set() }, all = { agreed: new Set(), accepted: new Set() };
     view.events.forEach((event, index) => {
@@ -179,6 +181,24 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     };
   }
 
+  // Arrivals and model switches happen to one member; everything else passes between members.
+  const isExchange = (event) => event.target_type !== "member" && event.target_type !== "model";
+
+  // The model a session's own client evidenced at a moment, or "" where nothing is known:
+  // before its first reading, between a switch's last old reading and first new one, or
+  // before its time in the team. A replay never borrows today's model for such a moment.
+  function modelAt(alias, at) {
+    const spans = view.item.workflow?.model_spans?.[alias] || [];
+    const found = spans.filter((span) => span.from <= at && (span.to == null || at <= span.to)).at(-1);
+    return found ? String(found.model || "") : "";
+  }
+
+  // The moment the replay shows: the last event already played, or just before the first.
+  function momentAt(cursor) {
+    if (!view.events.length) return null;
+    return cursor > 0 ? view.events[Math.min(cursor, view.events.length) - 1].at : view.events[0].at - 0.001;
+  }
+
   // The words of a message, when the page already holds them. Nothing is fetched for this.
   function firstLine(event) {
     if (event.target_type !== "message") return "";
@@ -190,7 +210,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
   // What a caption can open: only a record the page can show.
   function recordOf(event) {
     const id = event.target_id;
-    if (event.target_type === "member") return view.places.has(event.member) ? { detail: "member", id: event.member } : null;
+    if (event.target_type === "member" || event.target_type === "model") return view.places.has(event.member) ? { detail: "member", id: event.member } : null;
     if (event.target_type === "message") {
       const known = (view.item.activity || []).some((entry) => entry.id === id) || view.item.activityExtra?.[id]
         || (view.item.workflow?.messages || []).some((entry) => entry.id === id);
@@ -483,12 +503,13 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     const until = availability.quota_hold?.until || availability.resume_after || (byQuota ? member.native_quota?.policy?.resets_at : null);
     // The model is the one this session's own client last reported; the page never guesses one.
     const model = String(member.native_quota?.model || "").trim();
+    const evidenced = (view.item?.workflow?.model_spans?.[member.id] || []).length > 0;
     const note = held
       ? (Number.isFinite(until) && until > 0 ? t("暂停到 {0}", clock(until)) : byQuota ? t("额度受限，暂停中") : t("已暂停"))
       : (availabilityLabel(member, view.item) || providerLabel(member.provider));
     const unread = member.waiting?.unreceived_messages || 0;
     return `<button type="button" class="seat${held ? " seat-held" : ""}${member.state === "inactive" ? " seat-off" : ""}" data-detail="member" data-id="${esc(member.id)}" data-seat="${esc(member.id)}" data-provider="${esc(String(member.provider || "").toLowerCase())}" data-mood="idle">
-      ${botMarkup(member.provider)}${model ? `<span class="seat-model" title="${esc(t("模型：{0}", model))}">${esc(model)}</span>` : ""}
+      ${botMarkup(member.provider)}${model || evidenced ? `<span class="seat-model"${model ? ` title="${esc(t("模型：{0}", model))}"` : " hidden"}>${esc(model)}</span>` : ""}
       <span class="seat-card">
         <span class="seat-head">${providerAvatar(member.provider)}<strong class="seat-name">${esc(member.id)}</strong>${unread ? `<span class="seat-unread" title="${esc(t("{0} 条消息还没读", unread))}">${unread}</span>` : ""}</span>
         <span class="seat-work">${esc(short(member.current, 80))}</span>
@@ -522,6 +543,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
             <li><span class="swatch swatch-task"></span>${t("任务")}</li>
             <li><span class="swatch swatch-decision"></span>${t("共同决定")}</li>
             <li><span class="swatch swatch-member"></span>${t("加入")}</li>
+            <li><span class="swatch swatch-model"></span>${t("换模型")}</li>
           </ul>
           <p class="mat-hint">${t("拖空白处平移，滚轮缩放，卡片也能拖动。")}</p>
         </div>
@@ -767,6 +789,25 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     if (view.lit && !presentAt(view.lit, view.cursor)) light("");
   }
 
+  // Each seat's model label: the current reading live, the evidenced model in a replay.
+  function drawModels(live) {
+    const at = live ? null : momentAt(view.cursor);
+    const byId = new Map((view.item?.members || []).map((member) => [member.id, member]));
+    $$(".seat").forEach((seat) => {
+      const label = seat.querySelector(".seat-model");
+      if (!label) return;
+      const alias = seat.dataset.seat;
+      const now = live || at === null;
+      const model = now ? String(byId.get(alias)?.native_quota?.model || "").trim() : modelAt(alias, at);
+      // A past moment no first-hand reading covers says so instead of guessing.
+      const unknown = !now && !model, text = unknown ? t("模型未记录") : model;
+      label.hidden = !text;
+      label.classList.toggle("seat-model-unknown", unknown);
+      if (label.textContent !== text) label.textContent = text;
+      label.title = unknown ? t("这一刻没有这个会话自己的客户端报告过模型") : model ? t("模型：{0}", model) : "";
+    });
+  }
+
   // Everything that depends on the moment the replay points at.
   function drawMoment() {
     const live = view.cursor >= view.events.length;
@@ -777,6 +818,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     drawTags(held);
     drawMoods(held, live);
     drawCommons(commonsAt(view.cursor));
+    drawModels(live);
     $(".transport-scrub").value = String(view.cursor);
     $$(".tick").forEach((tick, position) => tick.classList.toggle("tick-past", position < view.cursor));
     $(".stage").classList.toggle("stage-past", !live);
@@ -788,7 +830,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     const box = $(".transport-caption");
     if (!text) {
       box.innerHTML = `<span class="caption-idle">${view.events.length
-        ? esc(t("最近 {0} 次来往，最后一次在 {1}。", view.events.filter((entry) => entry.target_type !== "member").length, clock(view.events.at(-1).at)))
+        ? esc(t("最近 {0} 次来往，最后一次在 {1}。", view.events.filter(isExchange).length, clock(view.events.at(-1).at)))
         : esc(t("这个团队还没有可以重播的交流。"))}</span>`;
       return;
     }
@@ -844,7 +886,8 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     if (!box) return;
     clearTimeout(view.hush);
     box.replaceChildren();
-    const words = firstLine(event), seat = event.actor ? placeOf(event.actor) : null;
+    const words = event.target_type === "model" ? t("换成 {0}", short(event.model, 48)) : firstLine(event);
+    const seat = event.actor ? placeOf(event.actor) : null;
     if (!words || !seat) return;
     const node = document.createElement("span");
     node.className = "bubble";
@@ -968,6 +1011,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     caption(sentence(event, view.roles), clock(event.at), event);
     say(event);
     if (event.target_type === "member") pulse(event.member, "seat-arriving");
+    if (event.target_type === "model") pulse(event.member, "seat-switching");
   }
 
   function stop(finished = false) {
@@ -1337,7 +1381,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     view.item = item;
     const before = view.events.length;
     const roster = new Set(item.members.map((member) => member.id));
-    view.events = (item.workflow?.events || []).filter((event) => event && event.actor && (event.target_type !== "member" || roster.has(event.member)));
+    view.events = (item.workflow?.events || []).filter((event) => event && event.actor && ((event.target_type !== "member" && event.target_type !== "model") || roster.has(event.member)));
     view.joins = new Map();
     view.events.forEach((event, index) => { if (event.target_type === "member") view.joins.set(event.member, index); });
     view.roles = taskRoles(item, view.events);

@@ -151,6 +151,9 @@ window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decis
         const to = (event.recipients || []).map((r) => r.alias).join(t("、"));
         return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(messageLabels[event.kind] || event.kind)}</span>${status}</div>${detailButton("event", event.target_id, loaded?.title || t("消息 #{0}", event.seq), "event-title")}<p class="view-note">${t("消息 #{0}{1}", event.seq, to ? t(" · 发给 {0}", esc(to)) : "")}</p></div></li>`;
       }
+      if (event.target_type === "model") {
+        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.member)} · ${esc(t("换模型"))}</span></div>${detailButton("member", event.member, t("{0} → {1}", event.previous, event.model), "event-title")}<p class="view-note">${esc(t("在 {0} 到 {1} 之间切换；时间来自这个会话自己的客户端。", date(event.since), date(event.at)))}</p></div></li>`;
+      }
       if (event.target_type === "member") {
         return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(t("成员加入"))}</span></div>${detailButton("member", event.member, t("{0} 加入团队", event.member), "event-title")}</div></li>`;
       }

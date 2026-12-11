@@ -52,6 +52,18 @@ SYNC_MARKS_TABLE = """CREATE TABLE peer_sync_marks (
     member_id TEXT NOT NULL REFERENCES members(id),
     synced_at REAL, acked_at REAL, PRIMARY KEY(team_id, member_id)
 )"""
+# Model history from each session's own client only (never shared, standalone or probe
+# readings): one row per stretch of one conversation on one model, from its first to its last
+# first-hand reading. Consecutive stretches of the same conversation with different models are
+# a switch. Only the newest few stretches per member stay.
+MODEL_TABLES = [
+    """CREATE TABLE IF NOT EXISTS native_model_spans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, member_id TEXT NOT NULL REFERENCES members(id),
+        provider TEXT NOT NULL, session_key TEXT NOT NULL, model TEXT NOT NULL,
+        first_at REAL NOT NULL, last_at REAL NOT NULL, updated REAL NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS native_model_spans_member ON native_model_spans(member_id, id)",
+]
 RECOVERY_TABLE = """CREATE TABLE native_quota_recovery (
     member_id TEXT PRIMARY KEY REFERENCES members(id), incident TEXT NOT NULL,
     due_at REAL, target TEXT, offered_at REAL, received_at REAL, confirmed_at REAL,
@@ -198,6 +210,15 @@ def has_sync_marks(db):
     )
 
 
+def has_model_history(db):
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_model_spans'"
+        ).fetchone()
+        is not None
+    )
+
+
 def has_task_changes(db):
     return (
         db.execute(
@@ -256,6 +277,7 @@ def migrate(store):
             and has_quota_holds(db)
             and has_sync_marks(db)
             and has_task_changes(db)
+            and has_model_history(db)
             and has_checkouts(db)
             and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='reset_task_checkout'"
@@ -296,5 +318,8 @@ def migrate(store):
             db.execute("""CREATE TABLE peer_task_changes(task_id TEXT NOT NULL REFERENCES peer_tasks(id),
                 revision INTEGER NOT NULL, manifest TEXT NOT NULL, created REAL NOT NULL,
                 PRIMARY KEY(task_id,revision))""")
+        if not has_model_history(db):
+            for statement in MODEL_TABLES:
+                db.execute(statement)
         db.execute(f"PRAGMA user_version={VERSION}")
     return backup

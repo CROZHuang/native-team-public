@@ -31,6 +31,7 @@ PORTABLE_TESTS = (
     "test_update",
     "test_quota_store",
     "test_cross_session_quota",
+    "test_model_history",
 )
 
 

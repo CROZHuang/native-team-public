@@ -251,6 +251,7 @@ class QuotaCollector:
                 meta,
                 value["observed_at"],
                 value["received_at"],
+                model_at=value["received_at"],  # this session's own statusline callback
             )
             self.seen[path.name] = signature
         return 1
@@ -529,6 +530,7 @@ class QuotaCollector:
                 metadata,
                 now,
                 now,
+                model_at=now,  # read from this session's own native client just now
             )
         self._status(
             "codex",
@@ -562,6 +564,9 @@ class QuotaCollector:
                         value["metadata"],
                         value["observed_at"],
                         value["received_at"],
+                        # The callback time: observed_at keeps the quota windows' time,
+                        # which does not move when only the model changes.
+                        model_at=value["received_at"],
                     )
                     self.seen[path.name] = signature
                 captured += 1

@@ -503,3 +503,89 @@ test("an opening the reader never saw is not marked as seen", async () => {
     await browser.close();
   }
 });
+
+// Model history: ada switched from gpt-a to gpt-b between 1700000250 and 1700000300; ben's
+// client first reported a model at 1700000350. Earlier moments have no first-hand model.
+const switchEvent = { ...hop("model:7", "model", "model:7", "switched", "", "ada", 1700000300), member: "ada", previous: "gpt-a", model: "gpt-b", since: 1700000250, revision: 7, seq: 7 };
+const modelTeam = {
+  ...liveTeam, id: "models", name: "Model sample", read_at: 1700000900,
+  members: [
+    { alias: "ada", provider: "codex", state: "active", current: "Writing", availability: ready, native_quota: { provider: "codex", model: "gpt-b", association: "verified", observed_at: 1700000800, windows: [], policy: null } },
+    { alias: "ben", provider: "agy", state: "active", current: "Reviewing", availability: ready, native_quota: { provider: "agy", model: "Gem C", association: "verified", observed_at: 1700000800, windows: [], policy: null } }
+  ],
+  tasks: pageOf([]), task_counts: {}, decisions: pageOf([]), decision_counts: {},
+  activity: pageOf([
+    { id: "m1", seq: 1, kind: "direct", author: "ada", body: "First", created: 1700000100, recipients: 1, received: 1, acknowledged: 0 },
+    { id: "m2", seq: 2, kind: "direct", author: "ben", body: "Second", created: 1700000280, recipients: 1, received: 1, acknowledged: 0 },
+    { id: "m3", seq: 3, kind: "direct", author: "ben", body: "Third", created: 1700000400, recipients: 1, received: 1, acknowledged: 0 }
+  ]),
+  workflow: { task_ids: [], decision_ids: [], messages: [], truncated: false, events: [
+    hop("message:1", "message", "m1", "direct", "received", "ada", 1700000100, [{ alias: "ben", received: true }]),
+    hop("message:2", "message", "m2", "direct", "received", "ben", 1700000280, [{ alias: "ada", received: true }]),
+    switchEvent,
+    hop("message:3", "message", "m3", "direct", "received", "ben", 1700000400, [{ alias: "ada", received: true }])
+  ], model_spans: {
+    ada: [{ model: "gpt-a", from: 1700000050, to: 1700000250 }, { model: "gpt-b", from: 1700000300, to: null }],
+    ben: [{ model: "Gem C", from: 1700000350, to: null }]
+  } }
+};
+
+test("a replay shows the model each session used then, and says when none was recorded", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER });
+  try {
+    const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width: 1280, height: 900 } });
+    await context.route("**/*", async route => {
+      const { hostname, pathname } = new URL(route.request().url());
+      assert.equal(hostname, "127.0.0.1");
+      if (pathname === "/config.js") return route.fulfill({ contentType: "text/javascript", body: 'window.nativeTeamMode = "live";' });
+      if (pathname === "/api/teams") return route.fulfill({ json: { teams: [modelTeam], read_at: modelTeam.read_at } });
+      if (pathname === "/api/teams/models") return route.fulfill({ json: modelTeam });
+      if (pathname === "/api/quota") return route.fulfill({ json: { read_at: modelTeam.read_at, providers: {} } });
+      const file = pathname === "/" ? "index.html" : pathname.slice(1);
+      if (!Object.hasOwn(files, file)) return route.fulfill({ status: 404, body: "" });
+      return route.fulfill({ body: await readFile(path.join(assets, file)), contentType: files[file] + "; charset=utf-8" });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    // The reader has seen the present, so no opening replay runs.
+    await page.addInitScript(() => localStorage.setItem("native-team:stage-seen:v1", JSON.stringify({ models: "message:3" })));
+    await page.goto("http://127.0.0.1:31237/");
+    await page.locator(".stage .seat").first().waitFor();
+    const labels = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll(".seat")].map(seat => {
+      const label = seat.querySelector(".seat-model");
+      return [seat.dataset.seat, label && !label.hidden ? (label.classList.contains("seat-model-unknown") ? "?" : label.textContent) : ""];
+    })));
+    const scrub = to => page.locator(".transport-scrub").evaluate((node, value) => {
+      node.value = String(value);
+      node.dispatchEvent(new Event("input", { bubbles: true }));
+    }, to);
+    assert.deepEqual(await labels(), { ada: "gpt-b", ben: "Gem C" }); // the present: current readings
+    assert.equal(await page.locator(".tick-model").count(), 1);
+    assert.ok((await page.locator(".mat-legend").textContent()).includes("换模型"));
+    await scrub(1);
+    assert.deepEqual(await labels(), { ada: "gpt-a", ben: "?" }); // ben's client had reported nothing yet
+    assert.equal(await page.locator('.seat[data-seat="ben"] .seat-model').textContent(), "模型未记录");
+    await scrub(2);
+    assert.deepEqual(await labels(), { ada: "?", ben: "?" }); // between ada's last gpt-a and first gpt-b reading
+    await scrub(3);
+    assert.deepEqual(await labels(), { ada: "gpt-b", ben: "?" });
+    assert.ok((await page.locator(".transport-caption").textContent()).includes("ada 把模型从 gpt-a 换成 gpt-b"));
+    await scrub(4);
+    assert.deepEqual(await labels(), { ada: "gpt-b", ben: "Gem C" });
+    // A switch is not an exchange between members: the idle caption counts three.
+    assert.ok((await page.locator(".transport-caption").textContent()).includes("最近 3 次来往"));
+    // The member's panel and the workflow timeline name the switch too.
+    await page.locator('.seat[data-seat="ada"]').click();
+    assert.ok((await page.locator(".detail-switches").textContent()).includes("gpt-a → gpt-b"));
+    await page.keyboard.press("Escape");
+    await page.getByRole("tab", { name: "协作图" }).click();
+    await page.locator('[data-workflow-mode="timeline"]').click();
+    assert.ok((await page.locator(".workflow-timeline").textContent()).includes("ada · 换模型"));
+    assert.ok((await page.locator(".workflow-timeline").textContent()).includes("gpt-a → gpt-b"));
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});

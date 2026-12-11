@@ -29,8 +29,17 @@ exchanged messages, tasks and team decisions, and **Replay exchanges** acts the 
 out in order. The view reads the same record as the other tabs and changes nothing in the
 ledger. Card positions are kept in your browser only. Each card carries a small mascot
 whose face follows the record, and beside it the model that session's own client last
-reported. A replay from the present starts with the team forming: members who were added
-later arrive in the order they joined. On a return visit it replays only what arrived since
+reported for the conversation it is on now; a conversation that has not named a model yet
+shows none. The record keeps the newest 60 stretches per member of one conversation on one
+model. When the monitor observes different models in successive readings from a session's
+own client within the same conversation, that switch appears in the replay, the member's panel
+and the workflow timeline (a team shows its newest 30), provided both readings fall within one
+stretch of the member's time in the team. The monitor sees only each client's latest report, so
+rapid switches between its readings may be missed. During a replay each label shows the
+model in use at that moment, or "Model not recorded" where no reading from the session's own
+client covers it; history starts when this version is installed. A replay from the present
+starts with the team forming: members who were added later arrive in the order they joined.
+On a return visit it replays only what arrived since
 the last one. The caption under the canvas opens the message, task or decision it names, a
 message's first line appears beside its sender, and decisions that still wait for answers
 are listed in the middle. A switch on the canvas sets the same refresh control as the

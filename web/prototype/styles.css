@@ -782,3 +782,17 @@ button:disabled { opacity: .65; }
 .detail-model { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; margin-top: 8px; font-size: .875rem; }
 .detail-model .muted { font-size: .8125rem; }
 @media (prefers-reduced-motion: reduce) { .seat-model { transition: none; } }
+
+/* ---- Live view, round 7: model switches a session's own client reported ---------------- */
+.stage { --switch: #ffb3dc; }
+.tick-model { height: 60%; background: var(--switch); }
+.swatch-model { border-color: var(--switch); }
+.seat-model[hidden] { display: none; }
+.seat-switching .seat-model { animation: model-switch .65s ease-out both; }
+@keyframes model-switch { from { background: var(--switch); color: var(--paper-ink); transform: translateY(-5px); } to { transform: none; } }
+@media (prefers-reduced-motion: reduce) { .seat-switching .seat-model { animation: none; } }
+.detail-switches { margin-top: 8px; font-size: .875rem; }
+.detail-switches ul { margin: 4px 0 0; padding: 0; list-style: none; }
+.detail-switches li { display: flex; flex-wrap: wrap; gap: 3px 10px; }
+.detail-switches time { color: var(--muted); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.seat-model.seat-model-unknown { border-style: dashed; background: rgba(7, 18, 66, .38); color: rgba(255, 255, 255, .78); font-style: italic; font-weight: 500; }

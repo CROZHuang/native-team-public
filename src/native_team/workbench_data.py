@@ -13,7 +13,7 @@ from .monitor import summary as monitor_summary
 from .schema import available, has_availability
 from .store import LedgerTooNew, TeamError
 from .availability import member_progress
-from .workbench_workflow import workflow_history
+from .workbench_workflow import trusted_models, workflow_history
 from .quota_collector import collector_status
 from .quota_store import shared_claude_account, claude_display_sources
 from .recovery import inbox_waits
@@ -323,6 +323,14 @@ def team_detail(state, identity):
                 if actor in waits:
                     # Inbox waits found inside this session's own client process.
                     member["waiting"]["inbox_waits"] = waits[actor]
+        trusted = trusted_models(db, identity)
+        if trusted is not None:
+            # The model a card names is the one this session's own client last reported,
+            # never a model that came with another session's shared quota reading.
+            for member in result["members"]:
+                quota = member.get("native_quota")
+                if isinstance(quota, dict):
+                    quota["model"], quota["model_at"] = trusted.get(member["alias"], ("", None))
         result["task_counts"] = {
             row[0]: row[1]
             for row in db.execute(

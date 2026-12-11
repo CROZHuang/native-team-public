@@ -19,7 +19,7 @@ from .claude_quota import (
 )
 from .peers import PeerStore
 from .quota_capture import finite, read_json
-from .schema import has_native_quota, has_quota_holds
+from .schema import has_model_history, has_native_quota, has_quota_holds
 from .store import CLAUDE_ALIASES, TeamError, new_id
 
 RECORDER = "native quota monitor"
@@ -678,6 +678,79 @@ def weekly_reserve_block(db, member_id, team_id=None, *, state=None, now=None):
     return None
 
 
+MODEL_SPANS_KEPT = 60
+
+
+def latest_model_span(db, member_id):
+    """The newest stretch a member's own client evidenced, or None (also without the table)."""
+    if not has_model_history(db):
+        return None
+    return db.execute(
+        "SELECT * FROM native_model_spans WHERE member_id=? ORDER BY id DESC LIMIT 1",
+        (member_id,),
+    ).fetchone()
+
+
+def record_model_reading(db, member_id, provider, session_key, model, at, stamp):
+    """Keep a session's model history from a first-hand reading of its own client.
+
+    `at` is when the client reported this model (its own callback or read time), not the
+    quota windows' time, which stays put when only the model changes. A reading older than
+    the newest stretch's last reading is ignored. The same conversation on the same model
+    extends that stretch; anything else starts a new one. A new stretch in the same
+    conversation is a switch (returns True); in another conversation it is not. Only the
+    newest MODEL_SPANS_KEPT stretches per member stay.
+    """
+    model = str(model or "").strip()
+    if not model or not finite(at) or not has_model_history(db):
+        return False
+    latest = latest_model_span(db, member_id)
+    if latest is not None and at < latest["last_at"]:
+        return False  # late: it neither moves nor rewrites what is known
+    same_conversation = latest is not None and (
+        latest["provider"],
+        latest["session_key"],
+    ) == (provider, session_key)
+    if same_conversation and latest["model"] == model:
+        db.execute(
+            "UPDATE native_model_spans SET last_at=?,updated=? WHERE id=?",
+            (at, stamp, latest["id"]),
+        )
+        return False
+    db.execute(
+        """INSERT INTO native_model_spans
+        (member_id,provider,session_key,model,first_at,last_at,updated) VALUES(?,?,?,?,?,?,?)""",
+        (member_id, provider, session_key, model, at, at, stamp),
+    )
+    db.execute(
+        """DELETE FROM native_model_spans WHERE member_id=? AND id NOT IN (
+            SELECT id FROM native_model_spans WHERE member_id=? ORDER BY id DESC LIMIT ?)""",
+        (member_id, member_id, MODEL_SPANS_KEPT),
+    )
+    return same_conversation
+
+
+def model_switches(spans):
+    """The switches in one member's stretches, given oldest first.
+
+    Two consecutive stretches of one conversation on different models are a switch: `since`
+    is the last reading of the old model and `at` the first of the new one, so it happened
+    between the two. A stretch that follows another conversation's is not a switch.
+    """
+    return [
+        {
+            "id": after["id"],
+            "previous": before["model"],
+            "model": after["model"],
+            "since": before["last_at"],
+            "at": after["first_at"],
+        }
+        for before, after in zip(spans, spans[1:])
+        if (before["provider"], before["session_key"]) == (after["provider"], after["session_key"])
+        and before["model"] != after["model"]
+    ]
+
+
 class QuotaStore:
     def __init__(self, store):
         self.store = store
@@ -694,7 +767,11 @@ class QuotaStore:
         received_at,
         *,
         now=None,
+        model_at=None,
     ):
+        """Store a native quota reading. Pass `model_at` only for a first-hand reading
+        from the session's own client (the time it reported the model); shared, standalone
+        and probe readings leave it out and never touch the model history."""
         stamp = time.time() if now is None else now
         _validate_snapshot(snapshot, stamp)
         if not all(
@@ -740,12 +817,40 @@ class QuotaStore:
                     (member_id,),
                 )
                 return False
-            if (
+            stale = bool(
                 old
                 and old["source_id"] == source_id
                 and received_at < old["received_at"]
+            )
+            # A first-hand model reading counts even when its quota part is older than the
+            # reading held (another session's shared reading may have arrived in between),
+            # but only for the conversation the member is on: a late reading of an earlier
+            # conversation adds nothing.
+            if (
+                finite(model_at)
+                and 0 <= model_at <= stamp + 2
+                and (not stale or old["session_key"] == session_key)
             ):
+                record_model_reading(
+                    db, member_id, snapshot["provider"], session_key, model, model_at, stamp
+                )
+            # Within one conversation the current model is the one first-hand readings
+            # established: a late, shared, probe or unnamed reading cannot replace it.
+            latest = latest_model_span(db, member_id)
+            trusted = (
+                latest["model"]
+                if latest is not None
+                and (latest["provider"], latest["session_key"]) == (snapshot["provider"], session_key)
+                else None
+            )
+            if stale:
+                if trusted is not None and old["session_key"] == session_key and old["model"] != trusted:
+                    db.execute(
+                        "UPDATE native_quota_sources SET model=? WHERE member_id=?",
+                        (trusted, member_id),
+                    )
                 return False
+            stored_model = model if trusted is None else trusted
             db.execute(
                 """INSERT INTO native_quota_sources
                 (member_id,source_id,provider,connection,session_key,account_key,model,observed_at,received_at,snapshot,association)
@@ -761,7 +866,7 @@ class QuotaStore:
                     connection,
                     session_key,
                     snapshot["account_key"],
-                    model,
+                    stored_model,
                     observed_at,
                     received_at,
                     json.dumps(snapshot, ensure_ascii=False, allow_nan=False),
