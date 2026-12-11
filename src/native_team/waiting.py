@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import select
 import sqlite3
+import struct
 import sys
 import time
 
@@ -191,6 +192,39 @@ def _pending(path, project, alias, mode):
         }
 
 
+# Files whose change can change what a wait reports. A commit writes the WAL (or, in
+# rollback mode, the database); a checkpoint writes the database; a replacement moves or
+# creates either. Readers only rewrite the -shm index and close files they opened for
+# writing, so neither the -shm file nor close events can wake a wait: they did, and every
+# wait's own read woke every wait again, about 19,000 times a second (12-10).
+LEDGER_FILES = frozenset({b"team.sqlite3", b"team.sqlite3-wal", b"team.sqlite3-journal"})
+# The watch itself ended or lost events: the ledger may have changed unseen.
+WATCH_LOST = 0x00000400 | 0x00000800 | 0x00002000 | 0x00004000 | 0x00008000
+# A burst of commits re-reads the ledger at most this often; a lone commit at once.
+RECHECK_SECONDS = 0.25
+
+
+def _ledger_changed(chunk):
+    """Whether these inotify records may mean the ledger changed.
+
+    Bytes that are not whole records count as a change: an unreadable batch must not
+    cost a wake. An empty read is no news.
+    """
+    offset = 0
+    while offset < len(chunk):
+        if len(chunk) - offset < 16:
+            return True
+        _, mask, _, length = struct.unpack_from("iIII", chunk, offset)
+        end = offset + 16 + length
+        if end > len(chunk):
+            return True
+        name = chunk[offset + 16 : end].split(b"\0", 1)[0]
+        if mask & WATCH_LOST or name in LEDGER_FILES:
+            return True
+        offset = end
+    return False
+
+
 def _open_watch(state):
     if sys.platform != "linux":
         return None
@@ -211,9 +245,9 @@ def _open_watch(state):
     try:
         # Watch BEFORE inspecting the predicate, so a commit between inspection and sleep
         # cannot disappear. Directory watch also observes WAL creation/replacement.
-        mask = (
-            0x00000002 | 0x00000008 | 0x00000080 | 0x00000100 | 0x00000400 | 0x00000800
-        )
+        # Modify, moved in, create, and the directory's own removal or move. No close
+        # events: every read-only connection emits them when it closes.
+        mask = 0x00000002 | 0x00000080 | 0x00000100 | 0x00000400 | 0x00000800
         if libc.inotify_add_watch(fd, os.fsencode(state), mask) < 0:
             raise OSError(ctypes.get_errno(), "Native sandbox cannot watch this ledger")
         return fd
@@ -264,6 +298,7 @@ def wait(
         was_deferred = False
         quiet_until = ready_limit = None
         while True:
+            checked = time.monotonic()
             snapshot = pending_state(path, project, alias, mode)
             availability = snapshot["availability"]
             gate = max(
@@ -326,14 +361,24 @@ def wait(
             if fd is None:
                 # This is local read-only waiting, not a scheduled model turn.
                 time.sleep(min(1.0, delay))
-            elif select.select([fd], [], [], delay)[0]:
+                continue
+            until = time.monotonic() + delay
+            while True:
+                left = until - time.monotonic()
+                if left <= 0 or not select.select([fd], [], [], left)[0]:
+                    break
                 try:
-                    os.read(fd, 65536)
+                    chunk = os.read(fd, 65536)
                 except BlockingIOError:
-                    pass
+                    chunk = b""
+                if not _ledger_changed(chunk):
+                    continue  # another file in the state directory: keep sleeping
                 if quiet_until is not None:
-                    # Unrelated filesystem traffic cannot postpone work indefinitely.
+                    # Ledger traffic cannot postpone work beyond the ready limit.
                     quiet_until = min(time.monotonic() + coalesce, ready_limit)
+                # Re-read now, or once the minimum interval since the last read has
+                # passed; commits arriving meanwhile are covered by that read.
+                until = min(until, checked + RECHECK_SECONDS)
     finally:
         if fd is not None:
             os.close(fd)

@@ -213,7 +213,7 @@ python -m pip wheel --no-deps --wheel-dir dist .
 python scripts/check_release.py dist
 ```
 
-Core inbox waiting uses inotify on Linux and checks the read-only ledger once per second when idle on Windows and macOS. Coordination uses forward-slash project-relative paths such as `src/ui`; on Windows and macOS it treats case and Unicode spelling variants as overlapping write reservations.
+Core inbox waiting uses inotify on Linux, where an idle wait reads the ledger again only when the ledger or its write-ahead log changes (at most four times a second during a burst of commits), and checks the read-only ledger once per second when idle on Windows and macOS. Coordination uses forward-slash project-relative paths such as `src/ui`; on Windows and macOS it treats case and Unicode spelling variants as overlapping write reservations.
 
 Use each Actions job's result for the commit you plan to run. Signed-in model turns, automatic startup at OS login and provider quota recovery require separate native acceptance. The current service installation and process-based agy quota-recovery integration are Linux-specific.
 
