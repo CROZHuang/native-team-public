@@ -290,10 +290,12 @@ test("live view shows the record and keeps a drag apart from a click", async () 
     assert.equal(await auto.getAttribute("aria-pressed"), "true");
     await page.selectOption("#refresh-interval", "0");
     assert.equal(await auto.getAttribute("aria-pressed"), "false");
-    // The wheel zooms, and 0 fits everything again.
+    // The wheel zooms, model labels stay visible even when zoomed out (<50%), and 0 fits everything again.
     const zoom = await page.locator(".zoom-level").textContent();
     const mat = await page.locator(".mat").boundingBox();
     await page.mouse.move(mat.x + 60, mat.y + 120);
+    await page.mouse.wheel(0, 1400);
+    assert.equal(await page.locator('.seat[data-seat="ada"] .seat-model').isVisible(), true);
     await page.mouse.wheel(0, -400);
     assert.notEqual(await page.locator(".zoom-level").textContent(), zoom);
     await page.locator(".mat").focus();

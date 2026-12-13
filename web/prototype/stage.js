@@ -355,7 +355,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     const step = 32 * k * (k < 0.55 ? 2 : 1);
     mat.style.backgroundSize = `${step.toFixed(2)}px ${step.toFixed(2)}px`;
     mat.style.backgroundPosition = `${x.toFixed(1)}px ${y.toFixed(1)}px`;
-    mat.dataset.zoom = k < 0.5 ? "far" : "near";
+    mat.dataset.zoom = "near";
     $(".zoom-level").textContent = `${Math.round(k * 100)}%`;
   }
 
