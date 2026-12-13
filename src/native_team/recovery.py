@@ -11,23 +11,117 @@ except ImportError:
     fcntl = None
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 
 from .checkouts import project_path
 from .availability import read_availability
+from .file_locks import acquire_exclusive_nowait
 from .peers import PeerStore
-from .quota_capture import process_info
+from .quota_capture import atomic_json, process_info, read_json
 from .quota_native import enrolled_agy_runtimes, enrolled_claude_clients
 from .quota_store import FRESH_SECONDS, RECORDER, applicable, current_blocking
 from .schema import has_recovery
 from .startup import console_entry
+from .store import TeamError
 
 RESET_GRACE = 90
 RECEIPT_GRACE = 120
+WAITS_DIR = "waits"
+WAIT_PROBE_LOCK = "probe.lock"
+
+
+class WaitRegistration:
+    """Hold an OS-locked wait metadata entry on Windows so `_watches` never reads cmdlines."""
+
+    def __init__(self, state, project, alias, mode, *, enabled=None):
+        self.state = Path(state)
+        self.project = str(project)
+        self.alias = alias
+        self.mode = mode
+        self.enabled = (os.name == "nt") if enabled is None else enabled
+        self._lock = None
+        self._lock_path = None
+        self._meta_path = None
+
+    def __enter__(self):
+        if not self.enabled or os.name != "nt":
+            return self
+        try:
+            from .win_proc import probe_lock_held, process_creation_time
+
+            pid = os.getpid()
+            ct = process_creation_time(pid)
+            if ct is None:
+                return self
+            waits_dir = self.state / WAITS_DIR
+            waits_dir.mkdir(parents=True, exist_ok=True)
+            probe_slot = waits_dir / WAIT_PROBE_LOCK
+            probe_slot.open("a").close()
+            # Best-effort sweep of unheld leftover entries from previous crashed waits.
+            for old_meta in list(waits_dir.glob("wait-*.json"))[:32]:
+                old_lock = old_meta.with_suffix(".lock")
+                if probe_lock_held(old_lock, probe_slot) is False:
+                    try:
+                        old_meta.unlink(missing_ok=True)
+                        old_lock.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            stem = f"wait-{pid}-{ct}"
+            lock_path = waits_dir / f"{stem}.lock"
+            meta_path = waits_dir / f"{stem}.json"
+            lock = lock_path.open("a")
+            try:
+                acquire_exclusive_nowait(lock)
+            except BaseException:
+                lock.close()
+                return self
+            self._lock = lock
+            self._lock_path = lock_path
+            self._meta_path = meta_path
+            atomic_json(
+                meta_path,
+                {
+                    "version": 1,
+                    "pid": pid,
+                    "start": str(ct),
+                    "instance": f"win:{pid}:{ct}",
+                    "mode": self.mode,
+                    "project": self.project,
+                    "alias": self.alias,
+                    "state": str(self.state.resolve()),
+                },
+            )
+        except OSError:
+            self._cleanup()
+        return self
+
+    def _cleanup(self):
+        if self._lock is not None:
+            try:
+                self._lock.close()
+            except OSError:
+                pass
+            self._lock = None
+        for path in (self._meta_path, self._lock_path):
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._meta_path = None
+        self._lock_path = None
+
+    def __exit__(self, *exc):
+        self._cleanup()
 
 
 def process_instance(pid=None, proc=Path("/proc")):
+    if os.name == "nt" and proc == Path("/proc"):
+        from .win_proc import win_process_instance
+
+        return win_process_instance(pid)
     # The native sandbox may have a PID namespace. /proc/self is authoritative even
     # when /proc is mounted from a different namespace than os.getpid(). Compare
     # the innermost PID + namespace inode + start time, which the host can also read.
@@ -54,10 +148,16 @@ def agy_lock_held(state, project, alias):
 
 def alias_lock_held(state, provider, project, alias):
     """Whether a live MCP connection holds this agy or Claude alias: True, False, or None if unreadable."""
+    digest = hashlib.sha256(f"{project}\0{alias}".encode()).hexdigest()
+    state_dir = Path(state)
+    path = state_dir / f"{provider}-{digest}.lock"
+    if os.name == "nt":
+        from .identity import ALIAS_PROBE_LOCK
+        from .win_proc import probe_lock_held
+
+        return probe_lock_held(path, state_dir / ALIAS_PROBE_LOCK)
     if fcntl is None:
         return None
-    digest = hashlib.sha256(f"{project}\0{alias}".encode()).hexdigest()
-    path = Path(state) / f"{provider}-{digest}.lock"
     try:
         with path.open("rb") as handle:
             try:
@@ -117,8 +217,89 @@ def inbox_waits(db, state, proc=Path("/proc")):
     return {member: len(found["inbox"].get(member, [])) for member in found["visible"]}
 
 
+def _win_watches(db, state, roots):
+    """Discover live waits on Windows via kernel-locked wait entries + Win32 ancestor proof."""
+    from .win_proc import (
+        find_root_ancestor,
+        probe_lock_held,
+        process_creation_time,
+        snapshot_tree,
+    )
+
+    members = {
+        r["id"]: r
+        for r in db.execute(
+            "SELECT id,alias,project FROM members WHERE provider IN ('agy','claude')"
+        )
+    }
+    result = {"recovery": {}, "inbox": {}}
+    state_resolved = Path(state).resolve()
+    waits_dir = state_resolved / WAITS_DIR
+    if not waits_dir.is_dir():
+        return {"recovery": {}, "inbox": {}, "visible": set(roots.values())}
+    tree = snapshot_tree()
+    probe_slot = waits_dir / WAIT_PROBE_LOCK
+    for meta_path in sorted(waits_dir.glob("wait-*.json"))[:256]:
+        lock_path = meta_path.with_suffix(".lock")
+        if probe_lock_held(lock_path, probe_slot) is not True:
+            continue
+        try:
+            meta = read_json(meta_path, 4096)
+        except (FileNotFoundError, OSError, ValueError):
+            continue
+        if (
+            not isinstance(meta, dict)
+            or meta.get("version") != 1
+            or type(meta.get("pid")) is not int
+            or meta["pid"] <= 0
+        ):
+            continue
+        pid = meta["pid"]
+        ct = process_creation_time(pid)
+        if ct is None or str(ct) != str(meta.get("start")):
+            continue
+        root_pid = find_root_ancestor(pid, roots, tree)
+        if root_pid is None:
+            continue
+        actor = roots[root_pid]
+        if actor not in members:
+            continue
+        mode = meta.get("mode", "all")
+        if (
+            mode not in {"recovery", "actionable", "all"}
+            or meta.get("alias") != members[actor]["alias"]
+        ):
+            continue
+        try:
+            if (
+                str(project_path(state_resolved, meta.get("project", "")))
+                != members[actor]["project"]
+            ):
+                continue
+            if Path(meta.get("state", "")).resolve() != state_resolved:
+                continue
+        except (OSError, ValueError, TeamError):
+            continue
+        instance = f"win:{pid}:{ct}"
+        bucket = "recovery" if mode == "recovery" else "inbox"
+        result[bucket].setdefault(actor, []).append(instance)
+    return {
+        "recovery": {
+            actor: sorted(set(instances))
+            for actor, instances in result["recovery"].items()
+        },
+        "inbox": {
+            actor: sorted(set(instances))
+            for actor, instances in result["inbox"].items()
+        },
+        "visible": set(roots.values()),
+    }
+
+
 def _watches(db, state, roots, proc):
     """Waits among the descendants of each member's own client process (roots: {pid: member})."""
+    if os.name == "nt" and proc == Path("/proc"):
+        return _win_watches(db, state, roots)
     members = {
         r["id"]: r
         for r in db.execute(

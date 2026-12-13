@@ -20,7 +20,13 @@ from .checkouts import project_path
 from .schema import available
 from .store import TeamError, check_ledger_version, conversation_uuid
 from .availability import parse_resume_after, read_availability
-from .recovery import RECEIPT_GRACE, process_instance, read_recovery, recovery_signal
+from .recovery import (
+    RECEIPT_GRACE,
+    WaitRegistration,
+    process_instance,
+    read_recovery,
+    recovery_signal,
+)
 
 
 def pending(path, project, alias, mode="all"):
@@ -198,10 +204,21 @@ def _pending(path, project, alias, mode):
 # writing, so neither the -shm file nor close events can wake a wait: they did, and every
 # wait's own read woke every wait again, about 19,000 times a second (12-10).
 LEDGER_FILES = frozenset({b"team.sqlite3", b"team.sqlite3-wal", b"team.sqlite3-journal"})
+LEDGER_NAMES_LOWER = frozenset({"team.sqlite3", "team.sqlite3-wal", "team.sqlite3-journal"})
 # The watch itself ended or lost events: the ledger may have changed unseen.
 WATCH_LOST = 0x00000400 | 0x00000800 | 0x00002000 | 0x00004000 | 0x00008000
 # A burst of commits re-reads the ledger at most this often; a lone commit at once.
 RECHECK_SECONDS = 0.25
+
+
+def _win_ledger_changed(names):
+    """Whether Windows ReadDirectoryChangesW filenames may mean the ledger changed.
+
+    None (buffer overflow) counts as changed so a wake is never lost.
+    """
+    if names is None:
+        return True
+    return any(name.lower() in LEDGER_NAMES_LOWER for name in names)
 
 
 def _ledger_changed(chunk):
@@ -279,106 +296,146 @@ def wait(
         raise TeamError(
             "Native Team ledger is not visible in this native sandbox; do not bypass permissions. Use an authorized native inbox schedule instead."
         )
-    if mode == "recovery" and sys.platform != "linux":
+    if mode == "recovery" and sys.platform not in {"linux", "win32"}:
         raise TeamError(
-            "Quota recovery requires Linux process evidence. Use --mode actionable for inbox work."
+            "Quota recovery requires Linux or Windows process evidence. Use --mode actionable for inbox work."
         )
+    fd = None
+    win_watch = None
+    if sys.platform == "linux":
+        try:
+            fd = _open_watch(state)
+            mechanism = {"wait_mode": "inotify" if fd is not None else "poll"}
+        except OSError as error:
+            # All native clients share the user's watch allowance. Resource exhaustion
+            # must not strand an idle peer; permission and path errors remain failures.
+            if error.errno not in {errno.EMFILE, errno.ENFILE, errno.ENOSPC}:
+                raise
+            fd = None
+            mechanism = {"wait_mode": "poll", "watch_errno": error.errno}
+    elif sys.platform == "win32" and os.name == "nt":
+        try:
+            from .win_proc import WinDirectoryWatch
+
+            win_watch = WinDirectoryWatch(state)
+            mechanism = {"wait_mode": "win32_notify"}
+        except OSError:
+            win_watch = None
+            mechanism = {"wait_mode": "poll"}
+    else:
+        mechanism = {"wait_mode": "poll"}
     try:
-        fd = _open_watch(state)
-        mechanism = {"wait_mode": "inotify" if fd is not None else "poll"}
-    except OSError as error:
-        # All native clients share the user's watch allowance. Resource exhaustion
-        # must not strand an idle peer; permission and path errors remain failures.
-        if error.errno not in {errno.EMFILE, errno.ENFILE, errno.ENOSPC}:
-            raise
-        fd = None
-        mechanism = {"wait_mode": "poll", "watch_errno": error.errno}
-    try:
-        deadline = time.monotonic() + timeout
-        was_deferred = False
-        quiet_until = ready_limit = None
-        while True:
-            checked = time.monotonic()
-            snapshot = pending_state(path, project, alias, mode)
-            availability = snapshot["availability"]
-            gate = max(
-                not_before or 0,
-                availability["resume_after"] or 0
-                if availability["status"] == "cooldown"
-                else 0,
-            )
-            gate = max(gate, snapshot.get("defer_until") or 0)
-            now, monotonic = time.time(), time.monotonic()
-            if gate > now:
-                # The bounded idle window follows an explicitly known reset. Expiring it
-                # before that time would itself wake a quota-limited native conversation.
-                deadline = monotonic + gate - now + timeout
-            elif was_deferred:
-                # Expiry or an explicit correction starts a fresh bounded idle window;
-                # retaining a removed/shortened reset would keep an idle helper too long.
-                deadline = monotonic + timeout
-            was_deferred = gate > now
-            unknown_reset = (
-                availability["status"] == "cooldown"
-                and availability["resume_after"] is None
-                and mode != "recovery"
-            )
-            # Re-evaluate time here: a reset may pass between the snapshot and this loop.
-            reasons = snapshot["reasons"] if not unknown_reset and now >= gate else []
-            if reasons and quiet_until is None:
-                quiet_until = monotonic + coalesce
-                ready_limit = monotonic + min(30, coalesce * 4)
-            if not reasons:
-                quiet_until = ready_limit = None
-            if reasons and monotonic >= min(quiet_until, ready_limit, deadline):
-                return {
-                    **mechanism,
-                    "provider": snapshot["provider"],
-                    "mode": mode,
-                    "effective_mode": snapshot["effective_mode"],
-                    "ready": True,
-                    "reasons": reasons,
-                    "next_step": "Read native team_state and peer_sync; this wait did not mark anything received. A recovery attempt does not clear a quota hold; verify native execution before recording ready.",
-                    **(
-                        {"recovery": snapshot["recovery"]} if mode == "recovery" else {}
-                    ),
-                }
-            remaining = deadline - monotonic
-            if remaining <= 0:
-                return {
-                    **mechanism,
-                    "provider": snapshot["provider"],
-                    "mode": mode,
-                    "effective_mode": snapshot["effective_mode"],
-                    "ready": False,
-                    "reason": "deadline",
-                    "next_step": "Re-arm quietly only while the user-authorized native conversation remains active",
-                }
-            # Recheck wall time after suspend or clock adjustment without waking a model.
-            delay = min(remaining, gate - now, 60) if gate > now else remaining
-            if quiet_until is not None:
-                delay = min(delay, max(0, min(quiet_until, ready_limit) - monotonic))
-            if fd is None:
-                # This is local read-only waiting, not a scheduled model turn.
-                time.sleep(min(1.0, delay))
-                continue
-            until = time.monotonic() + delay
+        with WaitRegistration(
+            state,
+            project,
+            alias,
+            mode,
+            enabled=(sys.platform == "win32" and os.name == "nt"),
+        ):
+            deadline = time.monotonic() + timeout
+            was_deferred = False
+            quiet_until = ready_limit = None
             while True:
-                left = until - time.monotonic()
-                if left <= 0 or not select.select([fd], [], [], left)[0]:
-                    break
-                try:
-                    chunk = os.read(fd, 65536)
-                except BlockingIOError:
-                    chunk = b""
-                if not _ledger_changed(chunk):
-                    continue  # another file in the state directory: keep sleeping
+                checked = time.monotonic()
+                snapshot = pending_state(path, project, alias, mode)
+                availability = snapshot["availability"]
+                gate = max(
+                    not_before or 0,
+                    availability["resume_after"] or 0
+                    if availability["status"] == "cooldown"
+                    else 0,
+                )
+                gate = max(gate, snapshot.get("defer_until") or 0)
+                now, monotonic = time.time(), time.monotonic()
+                if gate > now:
+                    # The bounded idle window follows an explicitly known reset. Expiring it
+                    # before that time would itself wake a quota-limited native conversation.
+                    deadline = monotonic + gate - now + timeout
+                elif was_deferred:
+                    # Expiry or an explicit correction starts a fresh bounded idle window;
+                    # retaining a removed/shortened reset would keep an idle helper too long.
+                    deadline = monotonic + timeout
+                was_deferred = gate > now
+                unknown_reset = (
+                    availability["status"] == "cooldown"
+                    and availability["resume_after"] is None
+                    and mode != "recovery"
+                )
+                # Re-evaluate time here: a reset may pass between the snapshot and this loop.
+                reasons = snapshot["reasons"] if not unknown_reset and now >= gate else []
+                if reasons and quiet_until is None:
+                    quiet_until = monotonic + coalesce
+                    ready_limit = monotonic + min(30, coalesce * 4)
+                if not reasons:
+                    quiet_until = ready_limit = None
+                if reasons and monotonic >= min(quiet_until, ready_limit, deadline):
+                    return {
+                        **mechanism,
+                        "provider": snapshot["provider"],
+                        "mode": mode,
+                        "effective_mode": snapshot["effective_mode"],
+                        "ready": True,
+                        "reasons": reasons,
+                        "next_step": "Read native team_state and peer_sync; this wait did not mark anything received. A recovery attempt does not clear a quota hold; verify native execution before recording ready.",
+                        **(
+                            {"recovery": snapshot["recovery"]} if mode == "recovery" else {}
+                        ),
+                    }
+                remaining = deadline - monotonic
+                if remaining <= 0:
+                    return {
+                        **mechanism,
+                        "provider": snapshot["provider"],
+                        "mode": mode,
+                        "effective_mode": snapshot["effective_mode"],
+                        "ready": False,
+                        "reason": "deadline",
+                        "next_step": "Re-arm quietly only while the user-authorized native conversation remains active",
+                    }
+                # Recheck wall time after suspend or clock adjustment without waking a model.
+                delay = min(remaining, gate - now, 60) if gate > now else remaining
                 if quiet_until is not None:
-                    # Ledger traffic cannot postpone work beyond the ready limit.
-                    quiet_until = min(time.monotonic() + coalesce, ready_limit)
-                # Re-read now, or once the minimum interval since the last read has
-                # passed; commits arriving meanwhile are covered by that read.
-                until = min(until, checked + RECHECK_SECONDS)
+                    delay = min(delay, max(0, min(quiet_until, ready_limit) - monotonic))
+                if fd is None and win_watch is None:
+                    # This is local read-only waiting, not a scheduled model turn.
+                    time.sleep(min(1.0, delay))
+                    continue
+                until = time.monotonic() + delay
+                if win_watch is not None:
+                    while True:
+                        left = until - time.monotonic()
+                        if left <= 0:
+                            break
+                        try:
+                            changed = win_watch.wait_names(left)
+                        except OSError:
+                            break
+                        if changed == []:
+                            break
+                        if not _win_ledger_changed(changed):
+                            continue
+                        if quiet_until is not None:
+                            quiet_until = min(time.monotonic() + coalesce, ready_limit)
+                        until = min(until, checked + RECHECK_SECONDS)
+                    continue
+                while True:
+                    left = until - time.monotonic()
+                    if left <= 0 or not select.select([fd], [], [], left)[0]:
+                        break
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        chunk = b""
+                    if not _ledger_changed(chunk):
+                        continue  # another file in the state directory: keep sleeping
+                    if quiet_until is not None:
+                        # Ledger traffic cannot postpone work beyond the ready limit.
+                        quiet_until = min(time.monotonic() + coalesce, ready_limit)
+                    # Re-read now, or once the minimum interval since the last read has
+                    # passed; commits arriving meanwhile are covered by that read.
+                    until = min(until, checked + RECHECK_SECONDS)
     finally:
+        if win_watch is not None:
+            win_watch.close()
         if fd is not None:
             os.close(fd)

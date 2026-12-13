@@ -64,13 +64,9 @@ def read_standalone_observation(path):
 def capture(payload, state, *, now=None):
     """Match the callback UUID before storing anything. A repaint is not a fresh quota reading."""
     stamp = time.time() if now is None else now
-    if (
-        os.name != "posix"
-        or not isinstance(payload, dict)
-        or not payload.get("session_id")
-    ):
+    if not isinstance(payload, dict) or not payload.get("session_id"):
         return
-    import fcntl
+    from .file_locks import acquire_exclusive_nowait
 
     session = conversation_uuid("claude", payload["session_id"])
     state = Path(state)
@@ -103,12 +99,20 @@ def capture(payload, state, *, now=None):
     )
     member_id = "__standalone__" if standalone else member[0]
     # Concurrent repaints cannot replace a newer observation with an older callback.
+    lock_path = path.with_suffix(".lock")
+    if lock_path.is_symlink():
+        return
     fd = os.open(
-        path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+        lock_path,
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0),
+        0o600,
     )
-    with os.fdopen(fd, "rb") as lock:
+    with os.fdopen(fd, "r+b") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_exclusive_nowait(lock)
         except BlockingIOError:
             return  # A later native repaint can observe a contended update.
         try:

@@ -356,7 +356,6 @@ class ModelHistoryTests(QuotaFixture):
         self.assertTrue(all("session" not in str(key) for e in workflow["events"] for key in e))
 
 
-@unittest.skipUnless(os.name == "posix", "the agy capture files are checked against the POSIX owner")
 class AgyModelHistoryTests(QuotaFixture):
     """Through the agy status-line capture and the collector, as the monitor runs them."""
 
@@ -502,7 +501,6 @@ class CodexModelHistoryTests(QuotaFixture):
         self.assertTrue(times[2][0] <= rows[0][2] <= times[2][1])
 
 
-@unittest.skipUnless(os.name == "posix", "the Claude status-line capture runs on POSIX")
 class ClaudeModelHistoryTests(unittest.TestCase):
     """Through the real status-line capture and collector, as the monitor runs them."""
 

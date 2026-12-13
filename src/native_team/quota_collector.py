@@ -211,10 +211,9 @@ class QuotaCollector:
 
     def _ingest_agy_file(self, path, runtimes, key):
         info = path.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o022
+        if not stat.S_ISREG(info.st_mode) or (
+            os.name == "posix"
+            and (info.st_uid != os.getuid() or info.st_mode & 0o022)
         ):
             raise ValueError("Unsafe quota snapshot file")
         value = read_json(path)

@@ -246,81 +246,53 @@ class CrossSessionQuotaTests(PeerFixture):
         )
         t0 = self.now - 40
         collector = QuotaCollector(self.store)
-        if os.name == "posix":
-            # Standalone unenrolled Claude session reports 6% weekly (<=7% conserve)
-            standalone_uuid = str(uuid.uuid4())
-            capture_claude(
-                {
-                    "session_id": standalone_uuid,
-                    "model": {"id": "claude-opus-5"},
-                    "rate_limits": {
-                        "five_hour": {"used_percentage": 20, "resets_at": self.now + 3600},
-                        "seven_day": {"used_percentage": 94, "resets_at": self.now + 86400},
-                    },
+        # Standalone unenrolled Claude session reports 6% weekly (<=7% conserve)
+        standalone_uuid = str(uuid.uuid4())
+        capture_claude(
+            {
+                "session_id": standalone_uuid,
+                "model": {"id": "claude-opus-5"},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 20, "resets_at": self.now + 3600},
+                    "seven_day": {"used_percentage": 94, "resets_at": self.now + 86400},
                 },
-                self.store.state,
-                now=t0,
-            )
-            # Must NOT pollute claude-*.json enrolled session files!
-            self.assertEqual(
-                [
-                    p.name
-                    for p in self.directory.glob("claude-*.json")
-                    if p.name != "claude-shared-account.json"
-                ],
-                [],
-            )
-            self.assertTrue((self.directory / "standalone-claude.json").is_file())
+            },
+            self.store.state,
+            now=t0,
+        )
+        # Must NOT pollute claude-*.json enrolled session files!
+        self.assertEqual(
+            [
+                p.name
+                for p in self.directory.glob("claude-*.json")
+                if p.name != "claude-shared-account.json"
+            ],
+            [],
+        )
+        self.assertTrue((self.directory / "standalone-claude.json").is_file())
 
-            collector.collect_claude()
-            self.quota.reconcile(now=t0 + 1, threshold=7, include_claude=True)
-            av = Availability(self.store).get(claude_member)
-            self.assertEqual(av["posture"], "conserve")
-            self.assertFalse(av["held"])
+        collector.collect_claude()
+        self.quota.reconcile(now=t0 + 1, threshold=7, include_claude=True)
+        av = Availability(self.store).get(claude_member)
+        self.assertEqual(av["posture"], "conserve")
+        self.assertFalse(av["held"])
 
-            # Now standalone Claude hits 100% used (0% remaining) -> enrolled Claude enters cooldown!
-            capture_claude(
-                {
-                    "session_id": standalone_uuid,
-                    "model": {"id": "claude-opus-5"},
-                    "rate_limits": {
-                        "five_hour": {"used_percentage": 25, "resets_at": self.now + 3600},
-                        "seven_day": {"used_percentage": 100, "resets_at": self.now + 86400},
-                    },
+        # Now standalone Claude hits 100% used (0% remaining) -> enrolled Claude enters cooldown!
+        capture_claude(
+            {
+                "session_id": standalone_uuid,
+                "model": {"id": "claude-opus-5"},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 25, "resets_at": self.now + 3600},
+                    "seven_day": {"used_percentage": 100, "resets_at": self.now + 86400},
                 },
-                self.store.state,
-                now=t0 + 20,
-            )
-            collector.collect_claude()
-            self.quota.reconcile(now=t0 + 21, threshold=7, include_claude=True)
-            self.assertTrue(Availability(self.store).get(claude_member)["held"])
-        else:
-            # Portable direct-ingest check for non-POSIX platforms (Windows).
-            self.quota.ingest(
-                claude_member,
-                "claude-direct",
-                "claude-conn",
-                "claude-sess",
-                "claude-opus-5",
-                {
-                    "provider": "claude",
-                    "source": "Claude Code native statusLine",
-                    "account_key": None,
-                    "windows": [
-                        {
-                            "bucket": "seven_day",
-                            "remaining": 0,
-                            "resets_at": self.now + 86400,
-                            "observed_at": t0 + 20,
-                        }
-                    ],
-                },
-                t0 + 20,
-                t0 + 20,
-                now=t0 + 20,
-            )
-            self.quota.reconcile(now=t0 + 21, threshold=7, include_claude=True)
-            self.assertTrue(Availability(self.store).get(claude_member)["held"])
+            },
+            self.store.state,
+            now=t0 + 20,
+        )
+        collector.collect_claude()
+        self.quota.reconcile(now=t0 + 21, threshold=7, include_claude=True)
+        self.assertTrue(Availability(self.store).get(claude_member)["held"])
 
         # Standalone AGY window on the same email updates enrolled idle AGY member!
         key = (self.directory / "identity.key").read_bytes()
@@ -379,7 +351,6 @@ class CrossSessionQuotaTests(PeerFixture):
         )
         self.assertIsNotNone(team2)
 
-    @unittest.skipUnless(os.name == "posix", "the Claude status-line capture is POSIX only")
     def test_a_claude_lane_whose_status_line_omits_the_low_window_is_announced_once(self):
         # Live 12-09: claude-academia's status line carried no five-hour window. With the
         # sibling that reported 3% fresh it was "conserve"; five minutes after that sibling

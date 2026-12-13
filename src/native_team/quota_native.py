@@ -17,6 +17,7 @@ from .quota_capture import (
     finite,
     process_info,
     pseudonym,
+    read_json,
     text,
     timestamp,
 )
@@ -59,8 +60,39 @@ def flock_owners(proc=Path("/proc")):
     return locks
 
 
+def _win_alias_lock_owner(state, provider, project, alias):
+    """Return verified live MCP server PID holding this Windows alias lock, or None."""
+    from .identity import ALIAS_PROBE_LOCK
+    from .win_proc import probe_lock_held, process_creation_time
+
+    digest = hashlib.sha256(f"{project}\0{alias}".encode()).hexdigest()
+    state_dir = Path(state)
+    lock_path = state_dir / f"{provider}-{digest}.lock"
+    if probe_lock_held(lock_path, state_dir / ALIAS_PROBE_LOCK) is not True:
+        return None
+    owner_path = state_dir / f"{provider}-{digest}.owner.json"
+    try:
+        owner = read_json(owner_path, 4096)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if (
+        not isinstance(owner, dict)
+        or owner.get("version") != 1
+        or owner.get("provider") != provider
+        or type(owner.get("pid")) is not int
+        or owner["pid"] <= 0
+    ):
+        return None
+    ct = process_creation_time(owner["pid"])
+    if ct is None or str(ct) != str(owner.get("start")):
+        return None
+    return owner["pid"]
+
+
 def alias_lock_owner(state, provider, project, alias, locks):
     """The live MCP connection holding this alias (see identity.py), as a pid, or None."""
+    if locks is None and os.name == "nt":
+        return _win_alias_lock_owner(state, provider, project, alias)
     digest = hashlib.sha256(f"{project}\0{alias}".encode()).hexdigest()
     try:
         stat = (Path(state) / f"{provider}-{digest}.lock").stat()
@@ -76,11 +108,19 @@ def enrolled_claude_clients(db, state, proc=Path("/proc")):
     nearest Claude Code ancestor. Inspect only OS process metadata. Never read cmdline,
     environ or conversations. Two lanes under one client are ambiguous and remain unbound.
     """
-    locks = flock_owners(proc)
+    use_win = os.name == "nt" and proc == Path("/proc")
+    locks = None if use_win else flock_owners(proc)
+    tree = None
+    if use_win:
+        from .win_proc import snapshot_tree, win_claude_client
+
+        tree = snapshot_tree()
     found = {}
     for row in db.execute(ENROLLED, ("claude",)).fetchall():
         pid = alias_lock_owner(state, "claude", row["project"], row["alias"], locks)
-        client = claude_client(pid, proc) if pid else None
+        if not pid:
+            continue
+        client = win_claude_client(pid, tree) if use_win else claude_client(pid, proc)
         if client:
             found.setdefault(client["pid"], []).append(row["id"])
     return {pid: members[0] for pid, members in found.items() if len(members) == 1}
@@ -93,12 +133,24 @@ def enrolled_agy_runtimes(db, state, proc=Path("/proc")):
     Multiple aliases under one native runtime are ambiguous and remain unbound.
     """
     rows = db.execute(ENROLLED, ("agy",)).fetchall()
-    locks = flock_owners(proc)
+    use_win = os.name == "nt" and proc == Path("/proc")
+    locks = None if use_win else flock_owners(proc)
+    tree = None
+    if use_win:
+        from .win_proc import snapshot_tree, win_agy_runtime, win_process_info
+
+        tree = snapshot_tree()
     candidates = {}
     for row in rows:
         pid = alias_lock_owner(state, "agy", row["project"], row["alias"], locks)
-        info = process_info(pid, proc) if pid else None
-        runtime = agy_runtime(pid, proc) if info else None
+        if not pid:
+            continue
+        if use_win:
+            info = win_process_info(pid, tree)
+            runtime = win_agy_runtime(pid, tree) if info else None
+        else:
+            info = process_info(pid, proc)
+            runtime = agy_runtime(pid, proc) if info else None
         if runtime:
             candidates.setdefault(runtime, []).append(
                 {

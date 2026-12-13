@@ -153,7 +153,9 @@ class PortableWaitTests(unittest.TestCase):
             thread.join()
         return result, reads.call_count, elapsed
 
-    @unittest.skipUnless(sys.platform == "linux", "the event watch is Linux only")
+    @unittest.skipUnless(
+        sys.platform in {"linux", "win32"}, "the event watch is Linux/Windows only"
+    )
     def test_an_idle_wait_sleeps_through_reads_and_other_files(self):
         # Live 12-10: eleven idle waits each ran at a full CPU core. Every read-only
         # connection's close was an event for every wait, including the wait's own.
@@ -171,11 +173,14 @@ class PortableWaitTests(unittest.TestCase):
                     time.sleep(0.002)
 
             result, reads, _ = self._counted_wait(store, project, 2, chatter)
-        self.assertEqual(result["wait_mode"], "inotify")
+        expected_mode = "inotify" if sys.platform == "linux" else "win32_notify"
+        self.assertEqual(result["wait_mode"], expected_mode)
         self.assertEqual(result["reason"], "deadline")
         self.assertLessEqual(reads, 3)
 
-    @unittest.skipUnless(sys.platform == "linux", "the event watch is Linux only")
+    @unittest.skipUnless(
+        sys.platform in {"linux", "win32"}, "the event watch is Linux/Windows only"
+    )
     def test_a_message_still_wakes_an_idle_wait_at_once(self):
         with tempfile.TemporaryDirectory() as temp:
             store, peers, project, sender, team = self._idle_reader(temp)
@@ -190,7 +195,9 @@ class PortableWaitTests(unittest.TestCase):
         self.assertLess(elapsed, 3)
         self.assertLessEqual(reads, 6)
 
-    @unittest.skipUnless(sys.platform == "linux", "the event watch is Linux only")
+    @unittest.skipUnless(
+        sys.platform in {"linux", "win32"}, "the event watch is Linux/Windows only"
+    )
     def test_a_burst_of_commits_is_read_at_a_bounded_rate(self):
         with tempfile.TemporaryDirectory() as temp:
             store, _, project, _, _ = self._idle_reader(temp)

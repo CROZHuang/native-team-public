@@ -28,8 +28,8 @@ def console_entry():
 
 
 def recovery_guidance(project, alias, state):
-    linux = sys.platform == "linux"
-    mode = "recovery" if linux else "actionable"
+    supported = sys.platform in {"linux", "win32"}
+    mode = "recovery" if supported else "actionable"
     entry = console_entry()
     if sys.platform == "win32":
         # The default native Windows shell is PowerShell; paths can contain apostrophes.
@@ -57,11 +57,11 @@ def recovery_guidance(project, alias, state):
                 mode,
             ]
         )
-    if not linux:
+    if not supported:
         return (
             f"When idle, run `{command}` through your OWN native background-command tool. "
             "Reuse one wait per conversation and sync on delivery. Respect pauses and native permissions. "
-            "Automatic agy quota-recovery observation requires Linux."
+            "Automatic agy quota-recovery observation requires Linux or Windows."
         )
     return (
         "Before substantial authorized work in this enrolled agy conversation, verify or arm "

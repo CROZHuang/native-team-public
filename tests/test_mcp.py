@@ -56,7 +56,7 @@ class NativeToolsTests(unittest.IsolatedAsyncioTestCase):
                 joined = await call(
                     "agy", "team_join", dict(alias="adviser", project=str(root))
                 )
-                mode = "recovery" if sys.platform == "linux" else "actionable"
+                mode = "recovery" if sys.platform in {"linux", "win32"} else "actionable"
                 self.assertIn(f"--mode {mode}", joined["recovery_setup"])
                 self.assertIn("OWN native background", joined["recovery_setup"])
                 work = (

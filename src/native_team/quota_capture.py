@@ -23,7 +23,14 @@ def atomic_json(path, value):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             json.dump(value, output, ensure_ascii=False, allow_nan=False)
-        os.replace(name, path)
+        for attempt in range(6 if os.name == "nt" else 1):
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -37,6 +44,10 @@ def read_json(path, limit=131072):
 
 
 def process_info(pid, proc=Path("/proc")):
+    if os.name == "nt" and proc == Path("/proc"):
+        from .win_proc import win_process_info
+
+        return win_process_info(pid)
     # Plain string paths: a scan of every process runs this once per process.
     try:
         base = f"{proc}/{pid}"
@@ -55,6 +66,10 @@ def process_info(pid, proc=Path("/proc")):
 
 def agy_runtime(pid=None, proc=Path("/proc")):
     """An OS process instance, not a reusable PID or a guessed window title."""
+    if os.name == "nt" and proc == Path("/proc"):
+        from .win_proc import win_agy_runtime
+
+        return win_agy_runtime(pid)
     pid = os.getpid() if pid is None else pid
     found = None
     for _ in range(24):
@@ -83,6 +98,10 @@ def claude_client(pid, proc=Path("/proc")):
     binary named claude; a still-running version that an update removed keeps its name.
     An npm install runs under node, which counts only as the MCP server's direct parent.
     """
+    if os.name == "nt" and proc == Path("/proc"):
+        from .win_proc import win_claude_client
+
+        return win_claude_client(pid)
     info, direct = process_info(pid, proc), True
     for _ in range(24):
         if info is None or info["parent"] <= 1 or info["parent"] == info["pid"]:
@@ -201,7 +220,12 @@ def _capture_standalone_agy(payload, state, stamp):
     if lock_path.is_symlink():
         return
     fd = os.open(
-        lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
+        lock_path,
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0),
+        0o600,
     )
     with os.fdopen(fd, "r+b") as lock:
         try:
