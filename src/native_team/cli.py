@@ -288,10 +288,25 @@ def main():
         default="auto",
         help="How to open explicitly selected Codex sessions: 'auto' (Desktop deep-link if installed, else CLI), 'desktop', or 'cli'",
     )
+    resume.add_argument(
+        "--model",
+        help="Override model for resumed sessions (default: inherit each session's pre-exit model)",
+    )
+    resume.add_argument(
+        "--effort",
+        help="Override reasoning effort for resumed sessions (e.g. low/medium/high/xhigh; default: inherit pre-exit effort)",
+    )
+    resume.add_argument(
+        "--no-inherit-model",
+        action="store_true",
+        help="Do not inherit each session's pre-exit model/effort; use each CLI's global default",
+    )
     resume_launch = commands.add_parser("resume-launch")
     resume_launch.add_argument("--agy", required=True)
     resume_launch.add_argument("--session", required=True)
     resume_launch.add_argument("--prompt", default="")
+    resume_launch.add_argument("--model", default="")
+    resume_launch.add_argument("--effort", default="")
     resume_launch.add_argument("--stagger", type=float, default=0.0)
     resume_launch.add_argument("--settle", type=float, default=1.5)
     resume_launch.add_argument("--ready-timeout", type=float, default=25.0)
@@ -721,6 +736,9 @@ def main():
                     in_place=args.in_place,
                     window_mode=args.window_mode,
                     codex_mode=args.codex_mode,
+                    inherit_model=not args.no_inherit_model,
+                    model_override=args.model,
+                    effort_override=args.effort,
                 )
             )
         elif args.command == "resume-launch":
@@ -734,6 +752,8 @@ def main():
                     args.agy,
                     args.session,
                     args.prompt,
+                    model=args.model or None,
+                    effort=args.effort or None,
                     stagger=args.stagger,
                     settle=args.settle,
                     ready_timeout=args.ready_timeout,

@@ -45,6 +45,8 @@ class ResumeFeatureTests(unittest.TestCase):
         self.agy_home = self.root / "fake-agy-home"
         (self.agy_home / "conversations").mkdir(parents=True)
         (self.agy_home / "brain").mkdir(parents=True)
+        self.codex_home = self.root / "fake-codex-home"
+        (self.codex_home / "sessions").mkdir(parents=True)
 
         self.store = Store(self.state)
         migrate(self.store)
@@ -157,7 +159,9 @@ class ResumeFeatureTests(unittest.TestCase):
         cid = ConnectionIdentity(self.state)
         cid.acquire("agy", str(self.project), "peer-online")
         try:
-            snap = inspect_resume(self.state, agy_home=self.agy_home)
+            snap = inspect_resume(
+                self.state, agy_home=self.agy_home, codex_home=self.codex_home
+            )
         finally:
             cid.close()
 
@@ -190,12 +194,16 @@ class ResumeFeatureTests(unittest.TestCase):
 
         # 5. Unreadable lock (alias_lock_held -> None) stays conservative: default_selected is False
         with patch("native_team.resume.alias_lock_held", return_value=None):
-            snap_unknown = inspect_resume(self.state, agy_home=self.agy_home)
+            snap_unknown = inspect_resume(
+                self.state, agy_home=self.agy_home, codex_home=self.codex_home
+            )
         for member in snap_unknown["teams"][0]["members"]:
             self.assertFalse(member["default_selected"])
 
     def test_windows_wt_encoded_command_and_three_provider_cli_shapes(self):
-        snap = inspect_resume(self.state, agy_home=self.agy_home)
+        snap = inspect_resume(
+            self.state, agy_home=self.agy_home, codex_home=self.codex_home
+        )
         team = snap["teams"][0]
         by_alias = {m["alias"]: m for m in team["members"]}
         bins = {"agy": "agy.exe", "codex": "codex.exe", "claude": "claude.exe"}
@@ -209,10 +217,13 @@ class ResumeFeatureTests(unittest.TestCase):
             wt_bin="wt.exe",
         )
         self.assertEqual(
-            agy_plan["cli_argv"][:3],
-            ["agy.exe", "--resume", self.conv_offline],
+            agy_plan["cli_argv"][:6],
+            ["agy.exe", "--resume", self.conv_offline, "--model", "Gemini 4 Neon", "-i"],
         )
-        self.assertEqual(agy_plan["cli_argv"][3], "-i")
+        self.assertEqual(agy_plan["model"], "Gemini 4 Neon")
+        self.assertEqual(agy_plan["model_source"], "quota")
+        self.assertIn("--model", agy_plan["exec_argv"])
+        self.assertIn("Gemini 4 Neon", agy_plan["exec_argv"])
         self.assertNotIn(";", agy_plan["prompt"])
         self.assertNotIn("\n", agy_plan["prompt"])
         self.assertEqual(agy_plan["launcher"], "wt")
@@ -230,13 +241,14 @@ class ResumeFeatureTests(unittest.TestCase):
             wt_bin="wt.exe",
         )
         self.assertEqual(current_win_plan["launch_argv"][:4], ["wt.exe", "-w", "0", "new-tab"])
-        # Verify Base64 UTF-16LE roundtrip preserves Chinese prompt & checkout path with zero raw semicolons
+        # Verify Base64 UTF-16LE roundtrip preserves Chinese prompt, model, & checkout path with zero raw semicolons
         self.assertTrue(agy_plan["encoded_command"].isascii())
         self.assertNotIn(";", agy_plan["encoded_command"])
         decoded_ps = base64.b64decode(agy_plan["encoded_command"]).decode("utf-16-le")
         self.assertIn("team_join", decoded_ps)
         self.assertIn("peer-offline", decoded_ps)
         self.assertIn(self.conv_offline, decoded_ps)
+        self.assertIn("Gemini 4 Neon", decoded_ps)
 
         codex_plan = build_member_launch_plan(
             by_alias["codex-worker"],
@@ -291,6 +303,7 @@ class ResumeFeatureTests(unittest.TestCase):
         snap = inspect_resume(
             self.state,
             agy_home=self.agy_home,
+            codex_home=self.codex_home,
             codex_desktop={"installed": True, "running": False},
         )
         team_a = snap["teams"][0]
@@ -414,6 +427,7 @@ class ResumeFeatureTests(unittest.TestCase):
             rc = run_interactive_tui(
                 self.state,
                 agy_home=self.agy_home,
+                codex_home=self.codex_home,
                 read_key=lambda: next(keys),
                 out=buf,
             )
@@ -428,7 +442,9 @@ class ResumeFeatureTests(unittest.TestCase):
         self.assertIsNotNone(unbound_plan["session_id"])
 
         # Confirm binding persisted in state/resume-sessions.json
-        snap_after = inspect_resume(self.state, agy_home=self.agy_home)
+        snap_after = inspect_resume(
+            self.state, agy_home=self.agy_home, codex_home=self.codex_home
+        )
         ub_after = next(
             m for m in snap_after["teams"][0]["members"] if m["alias"] == "peer-unbound"
         )
@@ -534,7 +550,9 @@ class ResumeFeatureTests(unittest.TestCase):
         self.assertIn("injectSteps", res_classic)
 
     def test_windows_agy_delayed_resume_plan_and_batch_stagger(self):
-        snap = inspect_resume(self.state, agy_home=self.agy_home)
+        snap = inspect_resume(
+            self.state, agy_home=self.agy_home, codex_home=self.codex_home
+        )
         team = snap["teams"][0]
         by_alias = {m["alias"]: m for m in team["members"]}
         bins = {"agy": "agy.exe", "codex": "codex.exe", "claude": "claude.exe"}
@@ -835,6 +853,300 @@ class ResumeFeatureTests(unittest.TestCase):
         )
         self.assertNotEqual(bad_proc.returncode, 0)
         self.assertIn("Invalid agy session ID", bad_proc.stderr)
+
+    def test_pre_exit_model_and_effort_inheritance_across_providers_and_overrides(self):
+        # 1. Newer AGY local transcript tail overrides stale quota model (e.g. switched right before exit)
+        tx_offline = (
+            self.agy_home
+            / "brain"
+            / self.conv_offline
+            / ".system_generated/logs/transcript.jsonl"
+        )
+        tx_offline.parent.mkdir(parents=True, exist_ok=True)
+        tx_offline.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hi"})
+            + "\n"
+            + json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-carbon-high",
+                    "content": "ok",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        future_ts = time.time() + 120.0
+        os.utime(tx_offline, (future_ts, future_ts))
+
+        # 2. Older AGY transcript loses to newer statusline quota model (e.g. switched via /model without new turn)
+        tx_online = (
+            self.agy_home
+            / "brain"
+            / self.conv_online
+            / ".system_generated/logs/transcript.jsonl"
+        )
+        tx_online.parent.mkdir(parents=True, exist_ok=True)
+        tx_online.write_text(
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-flash",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        old_ts = time.time() - 3600.0
+        os.utime(tx_online, (old_ts, old_ts))
+
+        # 3. Codex local session JSONL turn_context (>128KB before EOF) supplies both model and effort
+        codex_log = (
+            self.codex_home
+            / "sessions/2026/12/13"
+            / f"rollout-2026-12-13T01-00-00-{self.codex_uuid}.jsonl"
+        )
+        codex_log.parent.mkdir(parents=True, exist_ok=True)
+        codex_log.write_text(
+            json.dumps(
+                {
+                    "type": "turn_context",
+                    "payload": {
+                        "model": "gpt-6.3-astra",
+                        "effort": "xhigh",
+                    },
+                }
+            )
+            + "\n"
+            + (json.dumps({"type": "response_item", "payload": {"text": "x" * 4000}}) + "\n") * 45,
+            encoding="utf-8",
+        )
+
+        snap = inspect_resume(
+            self.state, agy_home=self.agy_home, codex_home=self.codex_home
+        )
+        team = snap["teams"][0]
+        by_alias = {m["alias"]: m for m in team["members"]}
+        bins = {"agy": "agy.exe", "codex": "codex.exe", "claude": "claude.exe"}
+
+        self.assertEqual(by_alias["peer-offline"]["model"], "gemini-4-carbon-high")
+        self.assertEqual(by_alias["peer-offline"]["model_source"], "transcript")
+        self.assertEqual(by_alias["peer-online"]["model"], "Gemini 4 Carbon (High)")
+        self.assertEqual(by_alias["peer-online"]["model_source"], "quota")
+        self.assertEqual(by_alias["codex-worker"]["model"], "gpt-6.3-astra")
+        self.assertEqual(by_alias["codex-worker"]["effort"], "xhigh")
+        self.assertEqual(by_alias["codex-worker"]["model_source"], "session")
+
+        # AGY plan inherits transcript model into both cli_argv and Windows resume-launch exec_argv
+        agy_plan = build_member_launch_plan(
+            by_alias["peer-offline"],
+            team["name"],
+            team_id=team["id"],
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+            python_bin="python.exe",
+        )
+        self.assertEqual(agy_plan["model"], "gemini-4-carbon-high")
+        self.assertIn("--model", agy_plan["exec_argv"])
+        self.assertEqual(
+            agy_plan["exec_argv"][agy_plan["exec_argv"].index("--model") + 1],
+            "gemini-4-carbon-high",
+        )
+        decoded_ps = base64.b64decode(agy_plan["encoded_command"]).decode("utf-16-le")
+        self.assertIn("gemini-4-carbon-high", decoded_ps)
+
+        # Codex CLI plan passes `-m <model> -c model_reasoning_effort=<effort>` before positional session ID
+        codex_cli_plan = build_member_launch_plan(
+            by_alias["codex-worker"],
+            team["name"],
+            team_id=team["id"],
+            codex_mode="cli",
+            windows=False,
+            bins=bins,
+        )
+        self.assertEqual(
+            codex_cli_plan["cli_argv"][:7],
+            [
+                "codex.exe",
+                "resume",
+                "-m",
+                "gpt-6.3-astra",
+                "-c",
+                "model_reasoning_effort=xhigh",
+                self.codex_uuid,
+            ],
+        )
+
+        # Claude plan passes recorded `--model` and optional `--effort`
+        claude_member = {**by_alias["claude-system"], "model": "claude-opus-5-5-high"}
+        claude_plan = build_member_launch_plan(
+            claude_member,
+            team["name"],
+            windows=False,
+            bins=bins,
+            effort_override="high",
+        )
+        self.assertEqual(
+            claude_plan["cli_argv"][:7],
+            [
+                "claude.exe",
+                "--resume",
+                self.claude_uuid,
+                "--model",
+                "claude-opus-5-5-high",
+                "--effort",
+                "high",
+            ],
+        )
+
+        # `--no-inherit-model` (`inherit_model=False`) omits model and effort flags completely
+        no_inh_plan = build_member_launch_plan(
+            by_alias["peer-offline"],
+            team["name"],
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+            inherit_model=False,
+        )
+        self.assertEqual(no_inh_plan["model"], "")
+        self.assertNotIn("--model", no_inh_plan["cli_argv"])
+        self.assertNotIn("--model", no_inh_plan["exec_argv"])
+
+        # Explicit model_override replaces inherited model and does NOT leak old inherited effort
+        ovr_codex = build_member_launch_plan(
+            by_alias["codex-worker"],
+            team["name"],
+            codex_mode="cli",
+            windows=False,
+            bins=bins,
+            model_override="gpt-5-mini",
+        )
+        self.assertEqual(ovr_codex["model"], "gpt-5-mini")
+        self.assertEqual(ovr_codex["effort"], "")
+        self.assertEqual(ovr_codex["model_source"], "override")
+        self.assertNotIn("-c", ovr_codex["cli_argv"])
+
+        # `run_agy_delayed_resume` forwards `--model` and `--effort` before `--log-file`
+        seen_cmds = []
+
+        class _QuickProc:
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+        rc = run_agy_delayed_resume(
+            "agy.exe",
+            self.conv_offline,
+            "",
+            model="Gemini 4 Carbon (Low)",
+            effort="low",
+            popen=lambda cmd: (seen_cmds.append(list(cmd)), _QuickProc())[1],
+            writer=lambda txt: (True, 0, 0),
+            temp_dir=self.root,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            seen_cmds[0][:7],
+            [
+                "agy.exe",
+                "--resume",
+                self.conv_offline,
+                "--model",
+                "Gemini 4 Carbon (Low)",
+                "--effort",
+                "low",
+            ],
+        )
+        self.assertEqual(seen_cmds[0][7], "--log-file")
+
+        # TUI `i` key toggles inherit_model off before launch
+        keys = iter(["ENTER", "i", "ENTER", "ENTER"])
+        buf = io.StringIO()
+        with (
+            patch("native_team.resume.ensure_monitor_running", return_value={"started": True}),
+            patch(
+                "native_team.resume.execute_launch_plans",
+                side_effect=lambda plans, **kw: [
+                    {**p, "launched": True, "mode": "mock_tab"} for p in plans
+                ],
+            ) as exec_mock,
+        ):
+            rc_tui = run_interactive_tui(
+                self.state,
+                agy_home=self.agy_home,
+                codex_home=self.codex_home,
+                read_key=lambda: next(keys),
+                out=buf,
+            )
+        self.assertEqual(rc_tui, 0)
+        self.assertTrue(all(p["model"] == "" for p in exec_mock.call_args[0][0]))
+
+        # CLI `--no-inherit-model` and `--model` flags work end-to-end
+        env = dict(os.environ)
+        env["CODEX_HOME"] = str(self.codex_home)
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        if src_dir.is_dir():
+            env["PYTHONPATH"] = str(src_dir) + (
+                os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+            )
+        p_no = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "native_team",
+                "--state",
+                str(self.state),
+                "resume",
+                "--team",
+                "CoreTeam",
+                "--alias",
+                "peer-offline",
+                "--no-inherit-model",
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(p_no.returncode, 0, p_no.stderr)
+        self.assertEqual(json.loads(p_no.stdout)["plans"][0]["model"], "")
+
+        p_ovr = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "native_team",
+                "--state",
+                str(self.state),
+                "resume",
+                "--team",
+                "CoreTeam",
+                "--alias",
+                "peer-offline",
+                "--model",
+                "Gemini 4 Carbon (High)",
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(p_ovr.returncode, 0, p_ovr.stderr)
+        self.assertEqual(
+            json.loads(p_ovr.stdout)["plans"][0]["model"],
+            "Gemini 4 Carbon (High)",
+        )
 
 
 if __name__ == "__main__":

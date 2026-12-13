@@ -7,6 +7,7 @@ without writing plaintext conversation UUIDs into the shared team ledger.
 import base64
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,8 @@ from .store import TeamError
 
 RESUME_BINDINGS_FILE = "resume-sessions.json"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
+MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9 ._():/+@-]{1,120}$")
+EFFORT_LEVEL_RE = re.compile(r"^[a-z]{2,16}$")
 STRICT_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
 )
@@ -57,9 +60,127 @@ def default_agy_home():
     return Path.home() / ".gemini/antigravity-cli"
 
 
+def default_codex_home():
+    override = os.environ.get("CODEX_HOME")
+    return Path(override).expanduser() if override else Path.home() / ".codex"
+
+
 def valid_session_id(value):
     cleaned = text(value, 160)
     return cleaned if cleaned and SESSION_ID_RE.fullmatch(cleaned) else ""
+
+
+def valid_model_name(value):
+    cleaned = text(value, 120)
+    if not cleaned or cleaned.startswith("-"):
+        return ""
+    return cleaned if MODEL_NAME_RE.fullmatch(cleaned) else ""
+
+
+def valid_effort_level(value):
+    cleaned = text(value, 16).lower()
+    return cleaned if cleaned and EFFORT_LEVEL_RE.fullmatch(cleaned) else ""
+
+
+def _read_tail_lines(path, max_bytes=65536):
+    """Read the last `max_bytes` of a local JSONL file without loading full transcripts."""
+    try:
+        st = path.stat()
+    except OSError:
+        return [], 0.0
+    try:
+        with path.open("rb") as handle:
+            if st.st_size > max_bytes:
+                handle.seek(st.st_size - max_bytes)
+                raw = handle.read(max_bytes)
+                lines = raw.decode("utf-8", errors="replace").splitlines()
+                lines = lines[1:] if len(lines) > 1 else lines
+            else:
+                lines = handle.read().decode("utf-8", errors="replace").splitlines()
+        return lines, float(st.st_mtime)
+    except OSError:
+        return [], 0.0
+
+
+def read_agy_session_model(session_id, *, agy_home=None):
+    """Return `(model, mtime)` from an AGY conversation's local transcript tail (read-only)."""
+    sid = valid_session_id(session_id)
+    if not sid:
+        return "", 0.0
+    root = Path(agy_home) if agy_home is not None else default_agy_home()
+    transcript = root / "brain" / sid / ".system_generated/logs/transcript.jsonl"
+    try:
+        file_size = transcript.stat().st_size
+    except OSError:
+        return "", 0.0
+    for window in (65536, 524288, 2097152):
+        lines, mtime = _read_tail_lines(transcript, max_bytes=window)
+        for line in reversed(lines):
+            if not line.strip() or "PLANNER_RESPONSE" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
+                model = valid_model_name(obj.get("model") or "")
+                if model:
+                    return model, mtime
+        if file_size <= window:
+            break
+    return "", 0.0
+
+
+def read_codex_session_model(session_id, *, codex_home=None):
+    """Return `(model, effort, mtime)` from a local Codex session's newest `turn_context`."""
+    sid = valid_session_id(session_id)
+    if not sid:
+        return "", "", 0.0
+    root = Path(codex_home) if codex_home is not None else default_codex_home()
+    sessions_dir = root / "sessions"
+    if not sessions_dir.is_dir():
+        return "", "", 0.0
+    try:
+        matches = sorted(
+            sessions_dir.rglob(f"*{sid}.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return "", "", 0.0
+    for match in matches[:3]:
+        try:
+            file_size = match.stat().st_size
+        except OSError:
+            continue
+        for window in (131072, 1048576, 4194304):
+            lines, mtime = _read_tail_lines(match, max_bytes=window)
+            for line in reversed(lines):
+                if not line.strip() or "turn_context" not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "turn_context":
+                    continue
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                model = valid_model_name(payload.get("model") or "")
+                effort = valid_effort_level(
+                    payload.get("effort")
+                    or payload.get("reasoning_effort")
+                    or (
+                        (payload.get("collaboration_mode") or {}).get("settings") or {}
+                    ).get("reasoning_effort")
+                    or ""
+                )
+                if model or effort:
+                    return model, effort, mtime
+            if file_size <= window:
+                break
+    return "", "", 0.0
 
 
 def load_session_bindings(state):
@@ -403,8 +524,8 @@ def _lookup_binding(bindings, member_id, project, alias):
     return None
 
 
-def resolve_member_sessions(db, state, members, *, agy_home=None):
-    """Resolve `{member_id: {session_id, source, model}}` across agy, codex, and claude."""
+def resolve_member_sessions(db, state, members, *, agy_home=None, codex_home=None):
+    """Resolve `{member_id: {session_id, source, model, effort, model_source}}` across providers."""
     state_dir = Path(state).expanduser().resolve()
     bindings = load_session_bindings(state_dir)
     key_path = state_dir / "quota/identity.key"
@@ -440,32 +561,61 @@ def resolve_member_sessions(db, state, members, *, agy_home=None):
         provider = m["provider"]
         bound = _lookup_binding(bindings, mid, m["project"], m["alias"])
         src_row = ledger_sources.get(mid)
-        model = (src_row["model"] if src_row and src_row.get("model") else "") or ""
+        quota_model = valid_model_name(
+            (src_row["model"] if src_row and src_row.get("model") else "") or ""
+        )
+        quota_ts = (
+            float(src_row.get("observed_at") or src_row.get("received_at") or 0.0)
+            if src_row and quota_model
+            else 0.0
+        )
 
         if provider in {"codex", "claude"}:
             native_id = valid_session_id(m.get("native_id") or "")
             if bound and (not native_id or bound["updated_at"] > 0):
-                resolved[mid] = {
-                    "session_id": bound["session_id"],
-                    "source": "bound" if bound["session_id"] != native_id else "native_id",
-                    "model": model,
-                }
+                sid = bound["session_id"]
+                src = "bound" if bound["session_id"] != native_id else "native_id"
             elif native_id:
-                resolved[mid] = {
-                    "session_id": native_id,
-                    "source": "native_id",
-                    "model": model,
-                }
+                sid = native_id
+                src = "native_id"
             else:
-                resolved[mid] = {"session_id": None, "source": None, "model": model}
+                sid = None
+                src = None
+
+            model = quota_model
+            effort = ""
+            model_source = "quota" if model else None
+            if provider == "codex" and sid:
+                sess_model, sess_effort, sess_ts = read_codex_session_model(
+                    sid, codex_home=codex_home
+                )
+                if sess_effort:
+                    effort = sess_effort
+                if sess_model and (not model or sess_ts >= quota_ts):
+                    model = sess_model
+                    model_source = "session"
+            resolved[mid] = {
+                "session_id": sid,
+                "source": src,
+                "model": model,
+                "effort": effort,
+                "model_source": model_source,
+            }
             continue
 
         # Provider == 'agy': combine verified native_quota_sources, pending agy-*.json, and local binding.
         hmac_sid = None
         hmac_ts = 0.0
+        model = quota_model
+        model_ts = quota_ts
+        model_source = "quota" if model else None
         pend = pending_agy.get(mid)
-        if pend and not model and pend["model"]:
-            model = pend["model"]
+        if pend:
+            pend_model = valid_model_name(pend.get("model") or "")
+            if pend_model and (not model or pend["received_at"] >= model_ts):
+                model = pend_model
+                model_ts = pend["received_at"]
+                model_source = "quota"
         if src_row and src_row.get("session_key") in hmac_to_uuid:
             hmac_sid = hmac_to_uuid[src_row["session_key"]]
             hmac_ts = float(src_row.get("received_at") or src_row.get("observed_at") or 0.0)
@@ -474,23 +624,32 @@ def resolve_member_sessions(db, state, members, *, agy_home=None):
             hmac_ts = pend["received_at"]
 
         if bound and (not hmac_sid or bound["updated_at"] >= hmac_ts):
-            resolved[mid] = {
-                "session_id": bound["session_id"],
-                "source": "bound",
-                "model": model,
-            }
+            sid = bound["session_id"]
+            src = "bound"
         elif hmac_sid:
-            resolved[mid] = {
-                "session_id": hmac_sid,
-                "source": "hmac",
-                "model": model,
-            }
+            sid = hmac_sid
+            src = "hmac"
         else:
-            resolved[mid] = {"session_id": None, "source": None, "model": model}
+            sid = None
+            src = None
+
+        if sid:
+            tx_model, tx_ts = read_agy_session_model(sid, agy_home=agy_home)
+            if tx_model and (not model or tx_ts > model_ts):
+                model = tx_model
+                model_source = "transcript"
+
+        resolved[mid] = {
+            "session_id": sid,
+            "source": src,
+            "model": model,
+            "effort": "",
+            "model_source": model_source,
+        }
     return resolved
 
 
-def inspect_resume(state, *, project=None, agy_home=None, codex_desktop=None):
+def inspect_resume(state, *, project=None, agy_home=None, codex_home=None, codex_desktop=None):
     """Build a complete read-only snapshot of teams, live lock/wait states, and resolved session IDs."""
     state_dir = Path(state).expanduser().resolve()
     proj_filter = str(project_path(state_dir, project)) if project is not None else None
@@ -548,7 +707,7 @@ def inspect_resume(state, *, project=None, agy_home=None, codex_desktop=None):
             all_members.extend(mrows)
 
         resolved_map = resolve_member_sessions(
-            db, state_dir, all_members, agy_home=agy_home
+            db, state_dir, all_members, agy_home=agy_home, codex_home=codex_home
         )
 
         teams_out = []
@@ -629,6 +788,8 @@ def inspect_resume(state, *, project=None, agy_home=None, codex_desktop=None):
                         "branch": mr["branch"],
                         "last_seen": mr["last_seen"],
                         "model": res_info.get("model") or "",
+                        "effort": res_info.get("effort") or "",
+                        "model_source": res_info.get("model_source"),
                         "online_state": online_state,
                         "lock_held": lock_held,
                         "inbox_waits": wait_count,
@@ -826,6 +987,8 @@ def run_agy_delayed_resume(
     session_id,
     prompt="",
     *,
+    model=None,
+    effort=None,
     stagger=0.0,
     settle=AGY_READY_SETTLE_SECONDS,
     ready_timeout=AGY_READY_TIMEOUT_SECONDS,
@@ -848,6 +1011,12 @@ def run_agy_delayed_resume(
     sid = valid_session_id(session_id)
     if not sid:
         raise TeamError("Invalid agy session ID for resume-launch")
+    clean_model = valid_model_name(model or "")
+    if model and str(model).strip() and not clean_model:
+        raise TeamError("Invalid model name for resume-launch")
+    clean_effort = valid_effort_level(effort or "")
+    if effort and str(effort).strip() and not clean_effort:
+        raise TeamError("Invalid reasoning effort for resume-launch")
     stagger = max(0.0, float(stagger or 0.0))
     settle = max(
         0.0, float(settle if settle is not None else AGY_READY_SETTLE_SECONDS)
@@ -870,8 +1039,14 @@ def run_agy_delayed_resume(
         out.flush()
         sleep(stagger)
 
+    model_flags = []
+    if clean_model:
+        model_flags.extend(["--model", clean_model])
+    if clean_effort:
+        model_flags.extend(["--effort", clean_effort])
+
     if writer is None and os.name != "nt":
-        fallback_cmd = [str(agy_bin), "--resume", sid]
+        fallback_cmd = [str(agy_bin), "--resume", sid, *model_flags]
         if extra_args:
             fallback_cmd.extend(extra_args)
         if clean_prompt:
@@ -893,7 +1068,7 @@ def run_agy_delayed_resume(
     log_path = Path(tmp.name)
     tmp.close()
 
-    cmd = [str(agy_bin), "--resume", sid, "--log-file", str(log_path)]
+    cmd = [str(agy_bin), "--resume", sid, *model_flags, "--log-file", str(log_path)]
     if extra_args:
         cmd.extend(extra_args)
 
@@ -982,6 +1157,14 @@ def run_agy_delayed_resume(
             pass
 
 
+def _format_model_tag(model, effort=""):
+    if not model:
+        return f"effort={effort}" if effort else ""
+    if effort and effort.lower() not in model.lower():
+        return f"{model} ({effort})"
+    return model
+
+
 def build_member_launch_plan(
     member,
     team_name,
@@ -995,6 +1178,9 @@ def build_member_launch_plan(
     wt_bin=None,
     stagger_seconds=0.0,
     python_bin=None,
+    inherit_model=True,
+    model_override=None,
+    effort_override=None,
 ):
     """Construct CLI argv, terminal launcher argv, and copyable command for one member."""
     if window_mode not in WINDOW_MODES:
@@ -1016,6 +1202,31 @@ def build_member_launch_plan(
     )
     deep_link = None
 
+    has_model_override = bool(model_override and str(model_override).strip())
+    if has_model_override:
+        effective_model = valid_model_name(model_override)
+        if not effective_model:
+            raise TeamError(f"Invalid --model value: {model_override}")
+        model_source = "override"
+    elif inherit_model:
+        effective_model = valid_model_name(member.get("model") or "")
+        model_source = (
+            (member.get("model_source") or "inherited") if effective_model else None
+        )
+    else:
+        effective_model = ""
+        model_source = None
+
+    has_effort_override = bool(effort_override and str(effort_override).strip())
+    if has_effort_override:
+        effective_effort = valid_effort_level(effort_override)
+        if not effective_effort:
+            raise TeamError(f"Invalid --effort value: {effort_override}")
+    elif inherit_model and not has_model_override:
+        effective_effort = valid_effort_level(member.get("effort") or "")
+    else:
+        effective_effort = ""
+
     desktop_info = (
         member.get("codex_desktop") if codex_desktop is None else codex_desktop
     )
@@ -1025,23 +1236,31 @@ def build_member_launch_plan(
     )
 
     if provider == "agy":
-        cli_argv = (
-            [binary, "--resume", session_id, "-i", prompt]
-            if session_id
-            else [binary]
-        )
+        cli_argv = [binary, "--resume", session_id] if session_id else [binary]
+        if effective_model:
+            cli_argv.extend(["--model", effective_model])
+        if effective_effort:
+            cli_argv.extend(["--effort", effective_effort])
+        if session_id:
+            cli_argv.extend(["-i", prompt])
     elif provider == "codex":
-        cli_argv = (
-            [binary, "resume", session_id, prompt]
-            if session_id
-            else [binary, "resume"]
-        )
+        cli_argv = [binary, "resume"]
+        if effective_model:
+            cli_argv.extend(["-m", effective_model])
+        if effective_effort:
+            cli_argv.extend(["-c", f"model_reasoning_effort={effective_effort}"])
+        if session_id:
+            cli_argv.extend([session_id, prompt])
     elif provider == "claude":
-        cli_argv = (
-            [binary, "--resume", session_id, prompt]
-            if session_id
-            else [binary, "--resume"]
-        )
+        cli_argv = [binary, "--resume"]
+        if session_id:
+            cli_argv.append(session_id)
+        if effective_model:
+            cli_argv.extend(["--model", effective_model])
+        if effective_effort:
+            cli_argv.extend(["--effort", effective_effort])
+        if session_id:
+            cli_argv.append(prompt)
     else:
         raise TeamError(f"Unsupported provider: {provider}")
 
@@ -1063,15 +1282,21 @@ def build_member_launch_plan(
             "--prompt",
             prompt,
         ]
+        if effective_model:
+            exec_argv.extend(["--model", effective_model])
+        if effective_effort:
+            exec_argv.extend(["--effort", effective_effort])
         if stagger_val > 0:
             exec_argv.extend(["--stagger", f"{stagger_val:g}"])
     else:
         exec_argv = cli_argv
 
     tab_title = f"{team_name} · {alias}"
+    model_tag = _format_model_tag(effective_model, effective_effort)
     banner = [
         f"[Native Team Resume] {team_name} / {alias} [{provider}]"
-        + (f" · session {session_id}" if session_id else " · UUID 未关联（请在 CLI 内选择原会话后粘贴下方重连指令）"),
+        + (f" · session {session_id}" if session_id else " · UUID 未关联（请在 CLI 内选择原会话后粘贴下方重连指令）")
+        + (f" · model {model_tag}" if model_tag else ""),
     ]
     if windows and provider == "agy" and session_id:
         banner.append("等待 agy 登录与 MCP/实验配置就绪后将自动注入重连指令，请勿急于手动输入。")
@@ -1158,6 +1383,9 @@ def build_member_launch_plan(
         "checkout": checkout,
         "session_id": session_id,
         "session_source": member.get("session_source"),
+        "model": effective_model,
+        "effort": effective_effort,
+        "model_source": model_source,
         "prompt": prompt,
         "cli_argv": cli_argv,
         "exec_argv": exec_argv,
@@ -1182,6 +1410,9 @@ def build_launch_plans(
     wt_bin=None,
     stagger_step=AGY_STAGGER_SECONDS,
     python_bin=None,
+    inherit_model=True,
+    model_override=None,
+    effort_override=None,
 ):
     """Build launch plans for a batch of `(team_dict, member_dict)` pairs with Windows AGY stagger."""
     use_windows = (os.name == "nt") if windows is None else windows
@@ -1205,6 +1436,9 @@ def build_launch_plans(
                 wt_bin=wt_bin,
                 stagger_seconds=stagger,
                 python_bin=python_bin,
+                inherit_model=inherit_model,
+                model_override=model_override,
+                effort_override=effort_override,
             )
         )
     return plans
@@ -1508,6 +1742,13 @@ def _pick_agy_conversation_tui(state, member, all_bound_ids, *, agy_home=None, r
                 )
                 member["session_id"] = chosen["id"]
                 member["session_source"] = "bound"
+                if not member.get("model"):
+                    tx_model, _ = read_agy_session_model(
+                        chosen["id"], agy_home=agy_home
+                    )
+                    if tx_model:
+                        member["model"] = tx_model
+                        member["model_source"] = "transcript"
             return "ok"
 
 
@@ -1521,14 +1762,20 @@ def run_interactive_tui(
     in_place=False,
     window_mode="team",
     codex_mode="auto",
+    inherit_model=True,
+    model_override=None,
+    effort_override=None,
     agy_home=None,
+    codex_home=None,
     read_key=_read_key,
     out=None,
 ):
     """Two-level (`/resume`-style) interactive picker: Team List -> Member Sessions."""
     out = sys.stdout if out is None else out
     _enable_windows_ansi()
-    snapshot = inspect_resume(state, project=project, agy_home=agy_home)
+    snapshot = inspect_resume(
+        state, project=project, agy_home=agy_home, codex_home=codex_home
+    )
     teams = snapshot["teams"]
     if not teams:
         out.write("Native Team: 当前范围内尚无已创建的团队。\n")
@@ -1564,8 +1811,16 @@ def run_interactive_tui(
             mon_str = "\x1b[32m运行中\x1b[0m" if mon_running else "\x1b[33m未运行 (恢复时将自动启动)\x1b[0m"
             quota_str = "\x1b[32m已启用\x1b[0m" if snapshot["quota_enabled"] else "\x1b[33m未启用\x1b[0m"
             win_str = "按团队专属窗口" if window_mode == "team" else "并入当前窗口 (-w 0)"
+            model_policy = (
+                f"强制覆盖: {_format_model_tag(model_override, effort_override or '')}"
+                if model_override
+                else ("继承退出前模型" if inherit_model else "使用 CLI 默认模型")
+            )
             out.write("\x1b[1;36mNative Team · Resume (团队与会话快速恢复)\x1b[0m\n")
-            out.write(f"后台服务: monitor [{mon_str}] · quota [{quota_str}] · 窗口策略: [{win_str} (按 w 切换)]\n")
+            out.write(
+                f"后台服务: monitor [{mon_str}] · quota [{quota_str}] · "
+                f"窗口策略: [{win_str} (w)] · 模型: [{model_policy} (i)]\n"
+            )
             out.write("  ↑/↓ 选择团队 · Enter 查看/选择成员 · a 一键恢复全部掉线会话 · r 刷新 · q 退出\n\n")
             for idx, t in enumerate(teams):
                 pointer = "\x1b[1;32m❯\x1b[0m" if idx == team_idx else " "
@@ -1590,7 +1845,9 @@ def run_interactive_tui(
             elif key in ("DOWN", "j"):
                 team_idx = (team_idx + 1) % len(teams)
             elif key == "r":
-                snapshot = inspect_resume(state, project=project, agy_home=agy_home)
+                snapshot = inspect_resume(
+                    state, project=project, agy_home=agy_home, codex_home=codex_home
+                )
                 teams = snapshot["teams"]
                 if not teams:
                     return 0
@@ -1598,6 +1855,19 @@ def run_interactive_tui(
                 auto_monitor = not no_services and not snapshot["monitor"].get("running")
             elif key == "w":
                 window_mode = "current" if window_mode == "team" else "team"
+            elif key == "i":
+                if model_override:
+                    model_override = None
+                    effort_override = None
+                    inherit_model = True
+                    notice = "已清除手动覆盖，恢复为自动继承各会话退出前模型。"
+                else:
+                    inherit_model = not inherit_model
+                    notice = (
+                        "已开启自动继承各会话退出前模型与 effort。"
+                        if inherit_model
+                        else "已关闭模型继承（将沿用各 CLI 全局默认模型）。"
+                    )
             elif key == "a":
                 pairs = [
                     (t, m)
@@ -1610,6 +1880,9 @@ def run_interactive_tui(
                     pairs,
                     window_mode=window_mode,
                     codex_mode=codex_mode,
+                    inherit_model=inherit_model,
+                    model_override=model_override,
+                    effort_override=effort_override,
                 )
                 _clear_screen(out)
                 if not no_services and not snapshot["monitor"].get("running"):
@@ -1649,9 +1922,16 @@ def run_interactive_tui(
                 chk_m = "[x]" if auto_monitor else "[ ]"
                 out.write(f"后台 monitor: \x1b[33m{chk_m} 启动时自动补拉后台 monitor (按 m 切换)\x1b[0m\n")
             win_str = f"按团队专属窗口 ({team.get('wt_window')})" if window_mode == "team" else "并入当前窗口 (-w 0)"
-            out.write(f"窗口策略: {win_str} (按 w 切换) · Codex 打开方式: {codex_mode} (按 c 切换 auto/desktop/cli)\n")
+            model_policy = (
+                f"覆盖: {_format_model_tag(model_override, effort_override or '')}"
+                if model_override
+                else ("继承退出前模型" if inherit_model else "CLI 全局默认")
+            )
             out.write(
-                "  ↑/↓ 移动 · Space 勾选/取消 · b 指定会话UUID · a 全选掉线 · Enter 恢复已选 · "
+                f"窗口策略: {win_str} (w) · 模型策略: {model_policy} (i) · Codex: {codex_mode} (c)\n"
+            )
+            out.write(
+                "  ↑/↓ 移动 · Space 勾选/取消 · b 指定会话UUID · i 切换模型继承 · a 全选掉线 · Enter 恢复已选 · "
                 + ("q 退出\n\n" if pinned_team else "Esc 返回团队列表 · q 退出\n\n")
             )
             for idx, m in enumerate(members):
@@ -1665,7 +1945,8 @@ def run_interactive_tui(
                 else:
                     st_colored = f"\x1b[90m{st_text}\x1b[0m"
                 sess_text = _session_badge(m)
-                model_part = f" · {m['model']}" if m.get("model") else ""
+                mtag = _format_model_tag(m.get("model") or "", m.get("effort") or "")
+                model_part = f" · {mtag}" if mtag else ""
                 out.write(
                     f" {pointer} {checked} \x1b[1m{m['alias']:<18}\x1b[0m [{m['provider']:<6}]  "
                     f"{st_colored}  ·  {sess_text}{model_part}\n"
@@ -1699,6 +1980,19 @@ def run_interactive_tui(
                 window_mode = "current" if window_mode == "team" else "team"
             elif key == "c":
                 codex_mode = {"auto": "desktop", "desktop": "cli", "cli": "auto"}[codex_mode]
+            elif key == "i":
+                if model_override:
+                    model_override = None
+                    effort_override = None
+                    inherit_model = True
+                    notice = "已清除手动覆盖，恢复为自动继承各会话退出前模型。"
+                else:
+                    inherit_model = not inherit_model
+                    notice = (
+                        "已开启自动继承各会话退出前模型与 effort。"
+                        if inherit_model
+                        else "已关闭模型继承（将沿用各 CLI 全局默认模型）。"
+                    )
             elif key == "b" and members:
                 cur = members[member_idx]
                 if cur["provider"] == "agy":
@@ -1757,6 +2051,9 @@ def run_interactive_tui(
                     [(team, m) for m in chosen_members],
                     window_mode=window_mode,
                     codex_mode=codex_mode,
+                    inherit_model=inherit_model,
+                    model_override=model_override,
+                    effort_override=effort_override,
                 )
                 launched = execute_launch_plans(plans, dry_run=dry_run, in_place=in_place)
                 _print_launch_summary(launched, dry_run=dry_run, out=out)
@@ -1775,8 +2072,10 @@ def _print_launch_summary(results, *, dry_run=False, out=None):
         sid = item["session_id"] or "(未指定 UUID，打开交互界面)"
         mode = item.get("mode", "")
         win_tag = f", window={item['wt_window']}" if item.get("wt_window") else ""
+        mtag = _format_model_tag(item.get("model") or "", item.get("effort") or "")
+        model_tag = f", model={mtag}" if mtag else ""
         out.write(
-            f"  · {item['alias']} [{item['provider']}] -> session={sid} ({mode}{win_tag})\n"
+            f"  · {item['alias']} [{item['provider']}] -> session={sid} ({mode}{win_tag}{model_tag})\n"
         )
         if dry_run or not item.get("launched"):
             out.write(f"    命令: {item['copyable']}\n")
@@ -1784,7 +2083,14 @@ def _print_launch_summary(results, *, dry_run=False, out=None):
 
 
 def _print_non_interactive_overview(
-    snapshot, *, team_filter=None, window_mode="team", codex_mode="auto"
+    snapshot,
+    *,
+    team_filter=None,
+    window_mode="team",
+    codex_mode="auto",
+    inherit_model=True,
+    model_override=None,
+    effort_override=None,
 ):
     teams = snapshot["teams"]
     if team_filter:
@@ -1808,7 +2114,11 @@ def _print_non_interactive_overview(
         )
         for m in t["members"]:
             mark = "[待恢复]" if m["default_selected"] else "[已在线]" if m["online_state"].startswith("online") or m["online_state"] == "codex_monitored" else f"[{m['state']}]"
-            print(f"  {mark} {m['alias']} [{m['provider']}]: {_status_badge(m)} · {_session_badge(m)}")
+            mtag = _format_model_tag(m.get("model") or "", m.get("effort") or "")
+            model_part = f" · {mtag}" if mtag else ""
+            print(
+                f"  {mark} {m['alias']} [{m['provider']}]: {_status_badge(m)} · {_session_badge(m)}{model_part}"
+            )
             if m["default_selected"]:
                 plan = build_member_launch_plan(
                     m,
@@ -1816,6 +2126,9 @@ def _print_non_interactive_overview(
                     team_id=t["id"],
                     window_mode=window_mode,
                     codex_mode=codex_mode,
+                    inherit_model=inherit_model,
+                    model_override=model_override,
+                    effort_override=effort_override,
                 )
                 print(f"    恢复命令: {plan['copyable']}")
 
@@ -1834,7 +2147,11 @@ def run_resume_cli(
     in_place=False,
     window_mode="team",
     codex_mode="auto",
+    inherit_model=True,
+    model_override=None,
+    effort_override=None,
     agy_home=None,
+    codex_home=None,
 ):
     """Entry point for `native-team resume` across interactive TUI and scriptable CLI modes."""
     state_dir = Path(state).expanduser().resolve()
@@ -1866,10 +2183,16 @@ def run_resume_cli(
             in_place=in_place,
             window_mode=window_mode,
             codex_mode=codex_mode,
+            inherit_model=inherit_model,
+            model_override=model_override,
+            effort_override=effort_override,
             agy_home=agy_home,
+            codex_home=codex_home,
         )
 
-    snapshot = inspect_resume(state_dir, project=project, agy_home=agy_home)
+    snapshot = inspect_resume(
+        state_dir, project=project, agy_home=agy_home, codex_home=codex_home
+    )
     teams = snapshot["teams"]
     if team:
         teams = [
@@ -1909,6 +2232,9 @@ def run_resume_cli(
         selected_pairs,
         window_mode=window_mode,
         codex_mode=codex_mode,
+        inherit_model=inherit_model,
+        model_override=model_override,
+        effort_override=effort_override,
     )
     results = (
         execute_launch_plans(plans, dry_run=dry_run, in_place=in_place)
@@ -1917,24 +2243,23 @@ def run_resume_cli(
     )
 
     if as_json:
-        import json
-
         payload = {
             **snapshot,
             "teams": teams,
             "monitor_action": monitor_action,
-            "plans": results if (explicit_action or dry_run) else [
-                build_member_launch_plan(
-                    m,
-                    t["name"],
-                    team_id=t["id"],
-                    window_mode=window_mode,
-                    codex_mode=codex_mode,
-                )
-                for t in teams
-                for m in t["members"]
-                if m["default_selected"]
-            ],
+            "plans": results if (explicit_action or dry_run) else build_launch_plans(
+                [
+                    (t, m)
+                    for t in teams
+                    for m in t["members"]
+                    if m["default_selected"]
+                ],
+                window_mode=window_mode,
+                codex_mode=codex_mode,
+                inherit_model=inherit_model,
+                model_override=model_override,
+                effort_override=effort_override,
+            ),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
@@ -1948,6 +2273,12 @@ def run_resume_cli(
         return 0
 
     _print_non_interactive_overview(
-        snapshot, team_filter=team, window_mode=window_mode, codex_mode=codex_mode
+        snapshot,
+        team_filter=team,
+        window_mode=window_mode,
+        codex_mode=codex_mode,
+        inherit_model=inherit_model,
+        model_override=model_override,
+        effort_override=effort_override,
     )
     return 0
