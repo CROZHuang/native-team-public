@@ -233,6 +233,49 @@ def main():
     )
     teams.add_argument("--project", type=Path, help="Show only this project's teams")
     teams.add_argument("--json", action="store_true", help="Team directory as JSON")
+    resume = commands.add_parser(
+        "resume",
+        help="Interactively select a team and fast-restart/auto-link offline member sessions",
+    )
+    resume.add_argument("--project", type=Path, help="Filter teams to one project")
+    resume.add_argument("--team", help="Target team name or ID")
+    resume.add_argument(
+        "--alias",
+        dest="aliases",
+        action="append",
+        help="Specific member alias to resume (repeatable)",
+    )
+    resume.add_argument(
+        "--all-offline",
+        action="store_true",
+        help="Automatically resume all offline active members without interactive prompts",
+    )
+    resume.add_argument(
+        "--bind",
+        dest="binds",
+        action="append",
+        help="Save a local session binding (<alias>=<session_uuid>) before resuming",
+    )
+    resume.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview resolved session IDs and commands without launching terminals",
+    )
+    resume.add_argument(
+        "--json",
+        action="store_true",
+        help="Output structured team/session resume inspection and launch plans as JSON",
+    )
+    resume.add_argument(
+        "--no-services",
+        action="store_true",
+        help="Do not automatically start the background notification monitor",
+    )
+    resume.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Run a single resumed session directly in the current terminal",
+    )
     ui = commands.add_parser("ui", help="Open the local read-only team workbench")
     ui.add_argument(
         "--port",
@@ -641,6 +684,23 @@ def main():
                 print(
                     "\nTeam status does not indicate whether each terminal is online."
                 )
+        elif args.command == "resume":
+            from .resume import run_resume_cli
+
+            raise SystemExit(
+                run_resume_cli(
+                    args.state,
+                    project=args.project,
+                    team=args.team,
+                    aliases=args.aliases,
+                    all_offline=args.all_offline,
+                    binds=args.binds,
+                    dry_run=args.dry_run,
+                    as_json=args.json,
+                    no_services=args.no_services,
+                    in_place=args.in_place,
+                )
+            )
         elif args.command == "version":
             from .updater import describe, installation
 

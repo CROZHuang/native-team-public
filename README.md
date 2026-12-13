@@ -60,7 +60,7 @@ into a warning tier or cooldown, **Overview** and the member detail drawer displ
 actionable alert badge alongside the dynamically tracked expected reset time.
 
 For terminal troubleshooting or status-line collection setup, run `native-team quota`
-(or `native-team quota --json`). On Linux it also lists, for each connected agy or Claude
+(or `native-team quota --json`). On Linux and Windows it also lists, for each connected agy or Claude
 Code session, how many inbox waits run inside that session's own client, so a session that
 is idle with no wait armed stands out. In the workbench, a member with unread messages and
 no such wait carries a note that the messages will not wake it. A count of zero is normal
@@ -173,6 +173,18 @@ Once the sessions have joined, one peer calls `peer_team` with the participating
 
 All participating clients must reach the same local state directory. The default is `.local/state/native-team` in the user's home. Put `--state PATH` before the subcommand to use a different private directory. On Windows choose an NTFS location with account-appropriate access controls.
 
+### Resume a team after a restart
+
+After an OS reboot or terminal restart, run `native-team resume` to inspect live session locks and reopen offline teammates in one step:
+
+```sh
+native-team resume
+native-team resume --team "TeamName" --all-offline
+native-team resume --dry-run --json
+```
+
+In an interactive terminal, `native-team resume` opens a two-level picker (teams first, then member sessions) with offline active peers pre-selected and already-connected MCP sessions skipped to prevent lock collisions. Codex and Claude Code sessions resolve their recorded native UUIDs directly; agy sessions match their local `conversations/` and `brain/` identifiers cryptographically against `native_quota_sources.session_key` (or an optional local `resume-sessions.json` binding) without storing plaintext conversation IDs in the ledger. Selected sessions launch with an initial reconnect prompt (`team_join`, `peer_sync`/`peer_ack`, and background `wait`), opening named tabs in Windows Terminal (`wt.exe`) on Windows or `tmux` windows when attached on POSIX, and starting `native-team monitor` automatically when stopped.
+
 ## Review changes across rounds
 
 After `native-team migrate`, the executor can include an optional `changes` object in
@@ -222,8 +234,8 @@ python -m pip wheel --no-deps --wheel-dir dist .
 python scripts/check_release.py dist
 ```
 
-Core inbox waiting uses inotify on Linux, where an idle wait reads the ledger again only when the ledger or its write-ahead log changes (at most four times a second during a burst of commits), and checks the read-only ledger once per second when idle on Windows and macOS. Coordination uses forward-slash project-relative paths such as `src/ui`; on Windows and macOS it treats case and Unicode spelling variants as overlapping write reservations.
+Core inbox waiting uses `inotify` on Linux and `ReadDirectoryChangesW` (`win32_notify`) on Windows, where an idle wait reads the ledger again only when the ledger or its write-ahead log changes (at most four times a second during a burst of commits), and checks the read-only ledger once per second when idle on macOS. Coordination uses forward-slash project-relative paths such as `src/ui`; on Windows and macOS it treats case and Unicode spelling variants as overlapping write reservations.
 
-Use each Actions job's result for the commit you plan to run. Signed-in model turns, automatic startup at OS login and provider quota recovery require separate native acceptance. The current service installation and process-based agy quota-recovery integration are Linux-specific.
+Use each Actions job's result for the commit you plan to run. Signed-in model turns, automatic startup at OS login and provider quota recovery require separate native acceptance. Process-based agy quota-recovery observation (`--mode recovery`) is supported on Linux and Windows; `systemd` user-service installation is Linux-specific.
 
 Released under the [MIT License](LICENSE).

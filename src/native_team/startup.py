@@ -80,14 +80,18 @@ def session_start(payload, state):
     """Return no steps for unknown, ambiguous, disabled or held conversations.
 
     Old verified association is useful when reopening: its live MCP lock need not yet
-    exist. This is identity evidence only, never evidence of current quota or liveness.
+    exist. For PreInvocation (invocationNum == 0), skip when the live alias lock is
+    already held so an active session never receives duplicate rejoin reminders.
     All reads are bounded and fail open; no Store construction or ledger mutation.
     """
     try:
-        if (
-            not isinstance(payload, dict)
-            or payload.get("hookEventName") != "SessionStart"
-        ):
+        if not isinstance(payload, dict):
+            return {}
+        event = payload.get("hookEventName")
+        if event == "PreInvocation":
+            if payload.get("invocationNum", 0) != 0:
+                return {}
+        elif event != "SessionStart":
             return {}
         session = text(payload.get("conversationId"), 160)
         if not session:
@@ -130,13 +134,21 @@ def session_start(payload, state):
                 return {}
             if read_availability(db, member["id"])["status"] == "cooldown":
                 return {}
+        if event == "PreInvocation":
+            from .recovery import alias_lock_held
+
+            if alias_lock_held(state, "agy", member["project"], member["alias"]) is True:
+                return {}
         reminder = (
             f"This native conversation has a retained Native Team enrollment as {member['alias']} "
             f"in {checkout}. Rejoin that same identity with your own native team_join "
             "if this MCP connection is new; do not create a replacement alias. "
             + recovery_guidance(member["project"], member["alias"], state)
         )
-        return {"injectSteps": [{"systemMessage": {"systemMessage": reminder}}]}
+        result = {"injectSteps": [{"systemMessage": {"systemMessage": reminder}}]}
+        if event == "PreInvocation":
+            result["terminationBehavior"] = ""
+        return result
     except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
         return {}
 

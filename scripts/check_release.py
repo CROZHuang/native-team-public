@@ -33,6 +33,7 @@ PORTABLE_TESTS = (
     "test_cross_session_quota",
     "test_model_history",
     "test_windows_parity",
+    "test_resume",
 )
 
 
