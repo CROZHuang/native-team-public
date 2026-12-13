@@ -288,6 +288,14 @@ def main():
         default="auto",
         help="How to open explicitly selected Codex sessions: 'auto' (Desktop deep-link if installed, else CLI), 'desktop', or 'cli'",
     )
+    resume_launch = commands.add_parser("resume-launch")
+    resume_launch.add_argument("--agy", required=True)
+    resume_launch.add_argument("--session", required=True)
+    resume_launch.add_argument("--prompt", default="")
+    resume_launch.add_argument("--stagger", type=float, default=0.0)
+    resume_launch.add_argument("--settle", type=float, default=1.5)
+    resume_launch.add_argument("--ready-timeout", type=float, default=25.0)
+    resume_launch.add_argument("extra_args", nargs=argparse.REMAINDER)
     ui = commands.add_parser("ui", help="Open the local read-only team workbench")
     ui.add_argument(
         "--port",
@@ -713,6 +721,23 @@ def main():
                     in_place=args.in_place,
                     window_mode=args.window_mode,
                     codex_mode=args.codex_mode,
+                )
+            )
+        elif args.command == "resume-launch":
+            from .resume import run_agy_delayed_resume
+
+            extra_args = args.extra_args
+            if extra_args[:1] == ["--"]:
+                extra_args = extra_args[1:]
+            raise SystemExit(
+                run_agy_delayed_resume(
+                    args.agy,
+                    args.session,
+                    args.prompt,
+                    stagger=args.stagger,
+                    settle=args.settle,
+                    ready_timeout=args.ready_timeout,
+                    extra_args=extra_args or None,
                 )
             )
         elif args.command == "version":

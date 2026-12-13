@@ -12,8 +12,11 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 from .checkouts import location, project_path
@@ -32,6 +35,16 @@ STRICT_UUID_RE = re.compile(
 )
 WINDOW_MODES = ("team", "current")
 CODEX_MODES = ("auto", "desktop", "cli")
+AGY_STAGGER_SECONDS = 1.5
+AGY_READY_SETTLE_SECONDS = 1.5
+AGY_READY_TIMEOUT_SECONDS = 25.0
+AGY_READY_MARKERS = (
+    "CLI ready for user input",
+    "Experiments refreshed after login",
+)
+AGY_REFRESH_START_MARKER = "Starting experiment refresh after login"
+AGY_REFRESH_DONE_MARKER = "Experiments refreshed after login"
+AGY_USER_INPUT_MARKER = "HandleUserInput"
 AGY_LIST_ROW_RE = re.compile(
     r"^([0-9a-fA-F]{8}-[0-9a-fA-F-]{27,})\s+"
     r"(\S+(?:\s+[KMGT]?B)?)\s+"
@@ -702,6 +715,273 @@ def powershell_encoded_command(checkout, title, banner_lines, argv):
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
 
+def win_write_console_input(text):
+    """Inject Unicode key events directly into the attached Windows console (`CONIN$`).
+
+    Works even for unfocused background Windows Terminal tabs without nested ConPTY.
+    Returns `(ok: bool, win32_error: int, events_written: int)`.
+    """
+    if os.name != "nt":
+        return (False, 0, 0)
+    if not text:
+        return (True, 0, 0)
+    from ctypes import wintypes
+
+    class _KEY_EVENT_RECORD(ctypes.Structure):
+        _fields_ = [
+            ("bKeyDown", wintypes.BOOL),
+            ("wRepeatCount", wintypes.WORD),
+            ("wVirtualKeyCode", wintypes.WORD),
+            ("wVirtualScanCode", wintypes.WORD),
+            ("UnicodeChar", wintypes.WORD),
+            ("dwControlKeyState", wintypes.DWORD),
+        ]
+
+    class _EVENT_UNION(ctypes.Union):
+        _fields_ = [
+            ("KeyEvent", _KEY_EVENT_RECORD),
+            ("_pad", ctypes.c_byte * 16),
+        ]
+
+    class _INPUT_RECORD(ctypes.Structure):
+        _fields_ = [
+            ("EventType", wintypes.WORD),
+            ("Event", _EVENT_UNION),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetConsoleMode.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetConsoleMode.restype = wintypes.BOOL
+    kernel32.WriteConsoleInputW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_INPUT_RECORD),
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.WriteConsoleInputW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    generic_rw = 0x80000000 | 0x40000000
+    file_share_rw = 0x00000001 | 0x00000002
+    open_existing = 3
+    invalid_handle = ctypes.c_void_p(-1).value
+    handle = kernel32.CreateFileW(
+        "CONIN$", generic_rw, file_share_rw, None, open_existing, 0, None
+    )
+    if not handle or handle == invalid_handle:
+        return (False, ctypes.get_last_error(), 0)
+    try:
+        mode = wintypes.DWORD()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return (False, ctypes.get_last_error(), 0)
+        raw_utf16 = text.encode("utf-16-le")
+        code_units = struct.unpack(f"<{len(raw_utf16) // 2}H", raw_utf16)
+        records = []
+        for unit in code_units:
+            vk = 0x0D if unit == 0x000D else 0x1B if unit == 0x001B else 0
+            sc = 0x1C if unit == 0x000D else 0x01 if unit == 0x001B else 0
+            for down in (1, 0):
+                rec = _INPUT_RECORD()
+                rec.EventType = 0x0001  # KEY_EVENT
+                rec.Event.KeyEvent.bKeyDown = down
+                rec.Event.KeyEvent.wRepeatCount = 1
+                rec.Event.KeyEvent.wVirtualKeyCode = vk
+                rec.Event.KeyEvent.wVirtualScanCode = sc
+                rec.Event.KeyEvent.UnicodeChar = unit
+                rec.Event.KeyEvent.dwControlKeyState = 0
+                records.append(rec)
+        total = 0
+        for start in range(0, len(records), 32):
+            chunk = records[start : start + 32]
+            arr = (_INPUT_RECORD * len(chunk))(*chunk)
+            written = wintypes.DWORD()
+            if not kernel32.WriteConsoleInputW(
+                handle, arr, len(chunk), ctypes.byref(written)
+            ):
+                return (False, ctypes.get_last_error(), total)
+            total += written.value
+            if start + 32 < len(records):
+                time.sleep(0.01)
+        return (True, 0, total)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def run_agy_delayed_resume(
+    agy_bin,
+    session_id,
+    prompt="",
+    *,
+    stagger=0.0,
+    settle=AGY_READY_SETTLE_SECONDS,
+    ready_timeout=AGY_READY_TIMEOUT_SECONDS,
+    extra_args=None,
+    popen=subprocess.Popen,
+    writer=None,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+    temp_dir=None,
+    out=None,
+):
+    """Launch `agy --resume <session_id>` without `-i` and inject `prompt` after experiments load.
+
+    Upstream `agy --resume -i` fires HandleUserInput ~0.2s after launch with a hardcoded 3s
+    timeout on Mendel experiments refresh; on connections >3s, lazy MCP (`call_mcp_tool`) and
+    sandbox flags (`BypassSandbox`) fail to attach. Watching `--log-file` until experiments
+    refresh and then injecting into the real Windows console (`CONIN$`) preserves full native
+    TUI behavior while ensuring MCP and sandbox tools are ready.
+    """
+    sid = valid_session_id(session_id)
+    if not sid:
+        raise TeamError("Invalid agy session ID for resume-launch")
+    stagger = max(0.0, float(stagger or 0.0))
+    settle = max(
+        0.0, float(settle if settle is not None else AGY_READY_SETTLE_SECONDS)
+    )
+    ready_timeout = max(
+        0.5,
+        float(
+            ready_timeout
+            if ready_timeout is not None
+            else AGY_READY_TIMEOUT_SECONDS
+        ),
+    )
+    out = sys.stdout if out is None else out
+    clean_prompt = " ".join((prompt or "").splitlines()).strip()
+
+    if stagger > 0:
+        out.write(
+            f"[Native Team] 错峰等待 {stagger:g}s 后拉起 agy 会话 {sid[:8]}…\n"
+        )
+        out.flush()
+        sleep(stagger)
+
+    if writer is None and os.name != "nt":
+        fallback_cmd = [str(agy_bin), "--resume", sid]
+        if extra_args:
+            fallback_cmd.extend(extra_args)
+        if clean_prompt:
+            fallback_cmd.extend(["-i", clean_prompt])
+        proc = popen(fallback_cmd)
+        while True:
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                continue
+
+    inject_fn = win_write_console_input if writer is None else writer
+    tmp = tempfile.NamedTemporaryFile(
+        prefix="nt-agy-resume-",
+        suffix=".log",
+        dir=temp_dir,
+        delete=False,
+    )
+    log_path = Path(tmp.name)
+    tmp.close()
+
+    cmd = [str(agy_bin), "--resume", sid, "--log-file", str(log_path)]
+    if extra_args:
+        cmd.extend(extra_args)
+
+    watcher = None
+    try:
+        proc = popen(cmd)
+        if clean_prompt:
+
+            def _read_log():
+                try:
+                    return log_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    return ""
+
+            def _inject_when_ready():
+                started = monotonic()
+                saw_ready = False
+                while monotonic() - started < ready_timeout and proc.poll() is None:
+                    content = _read_log()
+                    if AGY_USER_INPUT_MARKER in content:
+                        return
+                    if all(marker in content for marker in AGY_READY_MARKERS):
+                        saw_ready = True
+                        break
+                    sleep(0.25)
+                if proc.poll() is not None:
+                    return
+                if AGY_USER_INPUT_MARKER in _read_log():
+                    return
+                if saw_ready:
+                    # Wait briefly for any follow-up Mendel refresh (e.g., AICode routing
+                    # switch firing ~50–150ms after the first refresh) to start and complete.
+                    quiet_end = monotonic() + 0.35
+                    while monotonic() < quiet_end and proc.poll() is None:
+                        content = _read_log()
+                        if AGY_USER_INPUT_MARKER in content:
+                            return
+                        if content.count(AGY_REFRESH_START_MARKER) > content.count(
+                            AGY_REFRESH_DONE_MARKER
+                        ):
+                            break
+                        sleep(min(0.1, max(0.01, quiet_end - monotonic())))
+                    while monotonic() - started < ready_timeout and proc.poll() is None:
+                        content = _read_log()
+                        if AGY_USER_INPUT_MARKER in content:
+                            return
+                        if content.count(AGY_REFRESH_START_MARKER) <= content.count(
+                            AGY_REFRESH_DONE_MARKER
+                        ):
+                            break
+                        sleep(0.25)
+                if proc.poll() is not None or AGY_USER_INPUT_MARKER in _read_log():
+                    return
+                if saw_ready and settle > 0:
+                    settle_end = monotonic() + settle
+                    while monotonic() < settle_end and proc.poll() is None:
+                        if AGY_USER_INPUT_MARKER in _read_log():
+                            return
+                        sleep(min(0.2, max(0.01, settle_end - monotonic())))
+                if proc.poll() is not None or AGY_USER_INPUT_MARKER in _read_log():
+                    return
+                ok, _, _ = inject_fn(clean_prompt)
+                if ok and proc.poll() is None:
+                    sleep(0.3)
+                    if proc.poll() is None:
+                        inject_fn("\r")
+
+            watcher = threading.Thread(
+                target=_inject_when_ready,
+                name=f"nt-agy-inject-{sid[:8]}",
+                daemon=True,
+            )
+            watcher.start()
+
+        while True:
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                continue
+    finally:
+        if watcher is not None:
+            watcher.join(timeout=1.0)
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def build_member_launch_plan(
     member,
     team_name,
@@ -713,6 +993,8 @@ def build_member_launch_plan(
     windows=None,
     bins=None,
     wt_bin=None,
+    stagger_seconds=0.0,
+    python_bin=None,
 ):
     """Construct CLI argv, terminal launcher argv, and copyable command for one member."""
     if window_mode not in WINDOW_MODES:
@@ -763,11 +1045,36 @@ def build_member_launch_plan(
     else:
         raise TeamError(f"Unsupported provider: {provider}")
 
+    stagger_val = (
+        max(0.0, float(stagger_seconds or 0.0))
+        if (windows and provider == "agy" and session_id)
+        else 0.0
+    )
+    if windows and provider == "agy" and session_id:
+        exec_argv = [
+            str(python_bin or sys.executable),
+            "-m",
+            "native_team",
+            "resume-launch",
+            "--agy",
+            str(binary),
+            "--session",
+            str(session_id),
+            "--prompt",
+            prompt,
+        ]
+        if stagger_val > 0:
+            exec_argv.extend(["--stagger", f"{stagger_val:g}"])
+    else:
+        exec_argv = cli_argv
+
     tab_title = f"{team_name} · {alias}"
     banner = [
         f"[Native Team Resume] {team_name} / {alias} [{provider}]"
         + (f" · session {session_id}" if session_id else " · UUID 未关联（请在 CLI 内选择原会话后粘贴下方重连指令）"),
     ]
+    if windows and provider == "agy" and session_id:
+        banner.append("等待 agy 登录与 MCP/实验配置就绪后将自动注入重连指令，请勿急于手动输入。")
     if not session_id:
         banner.append(f"重连指令: {prompt}")
 
@@ -793,7 +1100,7 @@ def build_member_launch_plan(
                 else shlex.join([binary, "app", checkout])
             )
     elif windows:
-        encoded = powershell_encoded_command(checkout, tab_title, banner, cli_argv)
+        encoded = powershell_encoded_command(checkout, tab_title, banner, exec_argv)
         ps_argv = [
             "powershell.exe",
             "-NoLogo",
@@ -821,7 +1128,7 @@ def build_member_launch_plan(
             wt_window = None
         copyable = (
             f"Set-Location -LiteralPath {_ps_single_quote(checkout)}; & "
-            + " ".join(_ps_single_quote(part) for part in cli_argv)
+            + " ".join(_ps_single_quote(part) for part in exec_argv)
         )
     else:
         encoded = None
@@ -853,6 +1160,8 @@ def build_member_launch_plan(
         "session_source": member.get("session_source"),
         "prompt": prompt,
         "cli_argv": cli_argv,
+        "exec_argv": exec_argv,
+        "stagger_seconds": stagger_val,
         "launcher": launcher,
         "launch_argv": launch_argv,
         "wt_window": wt_window,
@@ -860,6 +1169,45 @@ def build_member_launch_plan(
         "encoded_command": encoded,
         "copyable": copyable,
     }
+
+
+def build_launch_plans(
+    team_member_pairs,
+    *,
+    window_mode="team",
+    codex_mode="auto",
+    codex_desktop=None,
+    windows=None,
+    bins=None,
+    wt_bin=None,
+    stagger_step=AGY_STAGGER_SECONDS,
+    python_bin=None,
+):
+    """Build launch plans for a batch of `(team_dict, member_dict)` pairs with Windows AGY stagger."""
+    use_windows = (os.name == "nt") if windows is None else windows
+    agy_idx = 0
+    plans = []
+    for team, member in team_member_pairs:
+        stagger = 0.0
+        if use_windows and member.get("provider") == "agy" and member.get("session_id"):
+            stagger = round(agy_idx * float(stagger_step), 3)
+            agy_idx += 1
+        plans.append(
+            build_member_launch_plan(
+                member,
+                team["name"],
+                team_id=team["id"],
+                window_mode=window_mode,
+                codex_mode=codex_mode,
+                codex_desktop=codex_desktop,
+                windows=use_windows,
+                bins=bins,
+                wt_bin=wt_bin,
+                stagger_seconds=stagger,
+                python_bin=python_bin,
+            )
+        )
+    return plans
 
 
 def ensure_monitor_running(state, *, codex_bin=None, dry_run=False, popen=subprocess.Popen):
@@ -917,7 +1265,7 @@ def execute_launch_plans(
     if in_place and len(plans) == 1 and plans[0]["launcher"] not in {"codex_desktop", "codex_app"}:
         plan = plans[0]
         cwd = plan["checkout"] if Path(plan["checkout"]).is_dir() else None
-        completed = run(plan["cli_argv"], cwd=cwd, check=False)
+        completed = run(plan.get("exec_argv") or plan["cli_argv"], cwd=cwd, check=False)
         results.append(
             {
                 **plan,
@@ -1251,21 +1599,18 @@ def run_interactive_tui(
             elif key == "w":
                 window_mode = "current" if window_mode == "team" else "team"
             elif key == "a":
-                plans = []
-                for t in teams:
-                    if t["state"] != "active":
-                        continue
-                    for m in t["members"]:
-                        if m["default_selected"]:
-                            plans.append(
-                                build_member_launch_plan(
-                                    m,
-                                    t["name"],
-                                    team_id=t["id"],
-                                    window_mode=window_mode,
-                                    codex_mode=codex_mode,
-                                )
-                            )
+                pairs = [
+                    (t, m)
+                    for t in teams
+                    if t["state"] == "active"
+                    for m in t["members"]
+                    if m["default_selected"]
+                ]
+                plans = build_launch_plans(
+                    pairs,
+                    window_mode=window_mode,
+                    codex_mode=codex_mode,
+                )
                 _clear_screen(out)
                 if not no_services and not snapshot["monitor"].get("running"):
                     mres = ensure_monitor_running(state, dry_run=dry_run)
@@ -1408,16 +1753,11 @@ def run_interactive_tui(
                         out.write("已启动后台 Native Team monitor 服务。\n")
                     elif mres.get("dry_run"):
                         out.write("Dry-run monitor: " + " ".join(mres["command"]) + "\n")
-                plans = [
-                    build_member_launch_plan(
-                        m,
-                        team["name"],
-                        team_id=team["id"],
-                        window_mode=window_mode,
-                        codex_mode=codex_mode,
-                    )
-                    for m in chosen_members
-                ]
+                plans = build_launch_plans(
+                    [(team, m) for m in chosen_members],
+                    window_mode=window_mode,
+                    codex_mode=codex_mode,
+                )
                 launched = execute_launch_plans(plans, dry_run=dry_run, in_place=in_place)
                 _print_launch_summary(launched, dry_run=dry_run, out=out)
                 return 0
@@ -1565,16 +1905,11 @@ def run_resume_cli(
         if not snapshot["monitor"].get("running"):
             monitor_action = ensure_monitor_running(state_dir, dry_run=dry_run or not explicit_action)
 
-    plans = [
-        build_member_launch_plan(
-            m,
-            t_obj["name"],
-            team_id=t_obj["id"],
-            window_mode=window_mode,
-            codex_mode=codex_mode,
-        )
-        for t_obj, m in selected_pairs
-    ]
+    plans = build_launch_plans(
+        selected_pairs,
+        window_mode=window_mode,
+        codex_mode=codex_mode,
+    )
     results = (
         execute_launch_plans(plans, dry_run=dry_run, in_place=in_place)
         if explicit_action or dry_run

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -18,10 +19,12 @@ from native_team.quota_capture import atomic_json, capture_agy
 from native_team.quota_collector import QuotaCollector
 from native_team.quota_native import capture_directory
 from native_team.resume import (
+    build_launch_plans,
     build_member_launch_plan,
     discover_agy_candidates,
     execute_launch_plans,
     inspect_resume,
+    run_agy_delayed_resume,
     run_interactive_tui,
     save_session_binding,
     wt_window_target,
@@ -529,6 +532,309 @@ class ResumeFeatureTests(unittest.TestCase):
             self.state,
         )
         self.assertIn("injectSteps", res_classic)
+
+    def test_windows_agy_delayed_resume_plan_and_batch_stagger(self):
+        snap = inspect_resume(self.state, agy_home=self.agy_home)
+        team = snap["teams"][0]
+        by_alias = {m["alias"]: m for m in team["members"]}
+        bins = {"agy": "agy.exe", "codex": "codex.exe", "claude": "claude.exe"}
+
+        # Windows agy with session_id routes through `python -m native_team resume-launch` (no `-i`)
+        win_plan = build_member_launch_plan(
+            by_alias["peer-offline"],
+            team["name"],
+            team_id=team["id"],
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+            python_bin="python.exe",
+        )
+        self.assertEqual(
+            win_plan["exec_argv"][:6],
+            ["python.exe", "-m", "native_team", "resume-launch", "--agy", "agy.exe"],
+        )
+        self.assertNotIn("-i", win_plan["exec_argv"])
+        decoded_ps = base64.b64decode(win_plan["encoded_command"]).decode("utf-16-le")
+        self.assertIn("resume-launch", decoded_ps)
+        self.assertNotIn(" '-i' ", decoded_ps)
+        self.assertIn("team_join", decoded_ps)
+
+        # `--in-place` on Windows agy uses `exec_argv` (`resume-launch`) rather than `-i`
+        runs = []
+
+        class _Done:
+            returncode = 0
+
+        res = execute_launch_plans(
+            [win_plan],
+            in_place=True,
+            run=lambda argv, **kw: (runs.append(argv), _Done())[1],
+        )
+        self.assertEqual(res[0]["mode"], "in_place")
+        self.assertEqual(runs[0], win_plan["exec_argv"])
+
+        # POSIX agy remains direct `cli_argv` (no Windows CONIN wrapper)
+        posix_plan = build_member_launch_plan(
+            by_alias["peer-offline"],
+            team["name"],
+            team_id=team["id"],
+            windows=False,
+            bins=bins,
+        )
+        self.assertEqual(posix_plan["exec_argv"], posix_plan["cli_argv"])
+        self.assertEqual(posix_plan["stagger_seconds"], 0.0)
+
+        # Batch build assigns incremental stagger ONLY to bound Windows `agy` plans
+        batch_pairs = [
+            (team, by_alias["peer-online"]),
+            (team, by_alias["claude-system"]),
+            (team, by_alias["peer-offline"]),
+            (team, by_alias["peer-unbound"]),
+            (team, by_alias["peer-pending"]),
+        ]
+        plans = build_launch_plans(
+            batch_pairs,
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+            stagger_step=1.5,
+            python_bin="python.exe",
+        )
+        self.assertEqual(
+            [p["stagger_seconds"] for p in plans],
+            [0.0, 0.0, 1.5, 0.0, 3.0],
+        )
+        self.assertNotIn("--stagger", plans[0]["exec_argv"])
+        self.assertEqual(plans[2]["exec_argv"][-2:], ["--stagger", "1.5"])
+        self.assertEqual(plans[4]["exec_argv"][-2:], ["--stagger", "3"])
+        self.assertEqual(plans[1]["exec_argv"], plans[1]["cli_argv"])
+        self.assertEqual(plans[3]["exec_argv"], plans[3]["cli_argv"])
+
+    def test_run_agy_delayed_resume_waits_for_experiments_guards_user_input_and_cleans_log(self):
+        # 1. Normal ready flow: waits for both ready markers, injects prompt + CR, cleans temp log, survives Ctrl+C
+        captured_cmd = []
+        created_logs = []
+        written = []
+        done_event = threading.Event()
+
+        class _ReadyProc:
+            def __init__(self, log_path):
+                self._rc = None
+                self._wait_calls = 0
+
+                def _drive():
+                    time.sleep(0.03)
+                    log_path.write_text(
+                        "CLI ready for user input\nStarting experiment refresh after login\n",
+                        encoding="utf-8",
+                    )
+                    time.sleep(0.03)
+                    # Simulate two-wave refresh (e.g. CCPA -> AICode Mendel switch)
+                    log_path.write_text(
+                        "CLI ready for user input\n"
+                        "Starting experiment refresh after login\n"
+                        "Experiments refreshed after login\n"
+                        "Starting experiment refresh after login\n",
+                        encoding="utf-8",
+                    )
+                    time.sleep(0.04)
+                    # Must NOT inject while wave-2 refresh is still in flight
+                    if written:
+                        raise AssertionError("Injected before wave-2 experiment refresh completed")
+                    log_path.write_text(
+                        "CLI ready for user input\n"
+                        "Starting experiment refresh after login\n"
+                        "Experiments refreshed after login\n"
+                        "Starting experiment refresh after login\n"
+                        "Experiments refreshed after login\n",
+                        encoding="utf-8",
+                    )
+                    done_event.wait(timeout=3.0)
+                    self._rc = 0
+
+                self._t = threading.Thread(target=_drive, daemon=True)
+                self._t.start()
+
+            def poll(self):
+                return self._rc
+
+            def wait(self):
+                self._wait_calls += 1
+                if self._wait_calls == 1:
+                    raise KeyboardInterrupt
+                self._t.join(timeout=3.0)
+                return 0 if self._rc is None else self._rc
+
+        def _fake_popen(cmd):
+            captured_cmd.append(list(cmd))
+            lp = Path(cmd[cmd.index("--log-file") + 1])
+            created_logs.append(lp)
+            return _ReadyProc(lp)
+
+        def _fake_writer(txt):
+            written.append(txt)
+            if txt == "\r":
+                done_event.set()
+            return (True, 0, len(txt) * 2)
+
+        sleeps = []
+        buf = io.StringIO()
+        real_sleep = time.sleep
+
+        def _track_sleep(sec):
+            sleeps.append(sec)
+            real_sleep(min(sec, 0.02))
+
+        rc = run_agy_delayed_resume(
+            "agy.exe",
+            self.conv_offline,
+            "请恢复 Native Team 连接",
+            stagger=1.5,
+            settle=0.05,
+            ready_timeout=3.0,
+            popen=_fake_popen,
+            writer=_fake_writer,
+            sleep=_track_sleep,
+            temp_dir=self.root,
+            out=buf,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps[0], 1.5)
+        self.assertIn("1.5s", buf.getvalue())
+        self.assertEqual(captured_cmd[0][:4], ["agy.exe", "--resume", self.conv_offline, "--log-file"])
+        self.assertNotIn("-i", captured_cmd[0])
+        self.assertEqual(written, ["请恢复 Native Team 连接", "\r"])
+        self.assertFalse(created_logs[0].exists())
+
+        # 2. User-input guard: if HandleUserInput appears before injection, skip auto-injection completely
+        written_guard = []
+        guard_logs = []
+
+        class _UserTypedProc:
+            def __init__(self, log_path):
+                self._rc = None
+
+                def _drive():
+                    log_path.write_text(
+                        "CLI ready for user input\nHandleUserInput called with text: hi\n",
+                        encoding="utf-8",
+                    )
+                    time.sleep(0.12)
+                    self._rc = 0
+
+                self._t = threading.Thread(target=_drive, daemon=True)
+                self._t.start()
+
+            def poll(self):
+                return self._rc
+
+            def wait(self):
+                self._t.join(timeout=3.0)
+                return 0
+
+        rc_guard = run_agy_delayed_resume(
+            "agy.exe",
+            self.conv_offline,
+            "should-not-inject",
+            settle=0.05,
+            ready_timeout=2.0,
+            popen=lambda cmd: (
+                guard_logs.append(Path(cmd[cmd.index("--log-file") + 1])),
+                _UserTypedProc(guard_logs[-1]),
+            )[1],
+            writer=lambda txt: (written_guard.append(txt), (True, 0, len(txt) * 2))[1],
+            sleep=_track_sleep,
+            temp_dir=self.root,
+        )
+        self.assertEqual(rc_guard, 0)
+        self.assertEqual(written_guard, [])
+        self.assertFalse(guard_logs[0].exists())
+
+        # 3. Fallback timeout: if upstream log wording changes, still injects after ready_timeout
+        written_fallback = []
+        fb_done = threading.Event()
+        fb_logs = []
+
+        class _SilentLogProc:
+            def __init__(self):
+                self._rc = None
+
+                def _drive():
+                    fb_done.wait(timeout=3.0)
+                    self._rc = 0
+
+                self._t = threading.Thread(target=_drive, daemon=True)
+                self._t.start()
+
+            def poll(self):
+                return self._rc
+
+            def wait(self):
+                self._t.join(timeout=3.0)
+                return 0
+
+        def _fb_writer(txt):
+            written_fallback.append(txt)
+            if txt == "\r":
+                fb_done.set()
+            return (True, 0, len(txt) * 2)
+
+        rc_fb = run_agy_delayed_resume(
+            "agy.exe",
+            self.conv_offline,
+            "fallback-prompt",
+            settle=0.0,
+            ready_timeout=0.5,
+            popen=lambda cmd: (
+                fb_logs.append(Path(cmd[cmd.index("--log-file") + 1])),
+                _SilentLogProc(),
+            )[1],
+            writer=_fb_writer,
+            sleep=_track_sleep,
+            temp_dir=self.root,
+        )
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual(written_fallback, ["fallback-prompt", "\r"])
+        self.assertFalse(fb_logs[0].exists())
+
+    def test_cli_resume_launch_is_hidden_and_validates_session(self):
+        env = dict(os.environ)
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        if src_dir.is_dir():
+            env["PYTHONPATH"] = str(src_dir) + (
+                os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+            )
+        help_proc = subprocess.run(
+            [sys.executable, "-m", "native_team", "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertNotIn("==SUPPRESS==", help_proc.stdout)
+        self.assertNotIn("\n    resume-launch", help_proc.stdout)
+
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "native_team",
+                "resume-launch",
+                "--agy",
+                "agy.exe",
+                "--session",
+                "bad session id with spaces!",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=15,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertIn("Invalid agy session ID", bad_proc.stderr)
 
 
 if __name__ == "__main__":
