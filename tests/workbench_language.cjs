@@ -591,3 +591,127 @@ test("a replay shows the model each session used then, and says when none was re
     await browser.close();
   }
 });
+
+// Soft-vinyl provider mascots: distinctive silhouettes, safe label clearance, reduced motion and duplicate providers.
+test("live mascots render distinctive provider parts, stay clear of model labels, and share stage paint", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER });
+  try {
+    const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width: 1280, height: 900 } });
+    const mascotTeam = {
+      ...liveTeam,
+      id: "mascots",
+      name: "Mascot sample",
+      members: [
+        { ...liveTeam.members[0], alias: "ada", provider: "codex", availability: ready, native_quota: { provider: "codex", model: "gpt-sample-1", association: "verified", observed_at: 1700000800, windows: [], policy: null } },
+        { ...liveTeam.members[1], alias: "ben", provider: "agy", availability: ready, native_quota: { provider: "agy", model: "Gem Sample (High)", association: "verified", observed_at: 1700000800, windows: [], policy: null } },
+        { ...liveTeam.members[2], alias: "cho", provider: "claude", availability: ready, native_quota: { provider: "claude", model: "Claude Sample", association: "verified", observed_at: 1700000800, windows: [], policy: null } },
+        { ...liveTeam.members[0], alias: "dan", provider: "codex", availability: ready, native_quota: { provider: "codex", model: "gpt-sample-2", association: "verified", observed_at: 1700000800, windows: [], policy: null } },
+        { ...liveTeam.members[1], alias: "eva", provider: "agy", availability: ready, native_quota: { provider: "agy", model: "Gem Sample (Low)", association: "verified", observed_at: 1700000800, windows: [], policy: null } },
+        { ...liveTeam.members[2], alias: "fay", provider: "claude", availability: ready, native_quota: { provider: "claude", model: "Claude Sample 2", association: "verified", observed_at: 1700000800, windows: [], policy: null } }
+      ],
+      tasks: pageOf([]),
+      task_counts: {},
+      decisions: pageOf([]),
+      decision_counts: {},
+      activity: pageOf([]),
+      workflow: { task_ids: [], decision_ids: [], messages: [], truncated: false, events: [] }
+    };
+    await context.route("**/*", async route => {
+      const { hostname, pathname } = new URL(route.request().url());
+      assert.equal(hostname, "127.0.0.1");
+      if (pathname === "/config.js") return route.fulfill({ contentType: "text/javascript", body: 'window.nativeTeamMode = "live";' });
+      if (pathname === "/api/teams") return route.fulfill({ json: { teams: [mascotTeam], read_at: mascotTeam.read_at } });
+      if (pathname === "/api/teams/mascots") return route.fulfill({ json: mascotTeam });
+      if (pathname === "/api/quota") return route.fulfill({ json: { read_at: mascotTeam.read_at, providers: {} } });
+      const file = pathname === "/" ? "index.html" : pathname.slice(1);
+      if (!Object.hasOwn(files, file)) return route.fulfill({ status: 404, body: "" });
+      return route.fulfill({ body: await readFile(path.join(assets, file)), contentType: files[file] + "; charset=utf-8" });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto("http://127.0.0.1:31238/");
+    await page.locator(".stage .seat").first().waitFor();
+    assert.equal(await page.locator(".seat").count(), 6);
+    // Provider-specific parts: Codex ears + feet, Claude crest + feet, agy wings + halo with no feet.
+    for (const seat of ["ada", "dan"]) {
+      assert.ok(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-codex .bot-ear`).count() >= 1);
+      assert.ok(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-codex .bot-foot`).count() >= 1);
+      assert.equal(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-codex :is(.bot-wing, .bot-halo)`).count(), 0);
+    }
+    for (const seat of ["cho", "fay"]) {
+      assert.ok(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-claude .bot-crest`).count() >= 1);
+      assert.ok(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-claude .bot-foot`).count() >= 1);
+      assert.equal(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-claude :is(.bot-wing, .bot-halo)`).count(), 0);
+    }
+    for (const seat of ["ben", "eva"]) {
+      assert.ok(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-agy .bot-wing`).count() >= 1);
+      assert.ok(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-agy .bot-halo`).count() >= 1);
+      assert.equal(await page.locator(`.seat[data-seat="${seat}"] .bot.bot-agy .bot-foot`).count(), 0);
+    }
+    // Every provider keeps all 10 mutually exclusive .bot-face layers and zero animations under reduced motion.
+    for (const seat of ["ada", "ben", "cho"]) {
+      const check = await page.locator(`.seat[data-seat="${seat}"]`).evaluate(node => {
+        const mood = node.dataset.mood;
+        const sample = () => ({
+          face: [...node.querySelectorAll(".bot-face")].filter(face => getComputedStyle(face).display !== "none").map(face => face.classList[1]).join("+"),
+          anims: [...node.querySelectorAll(".bot, .bot *")].reduce((n, el) => n + el.getAnimations().length, 0)
+        });
+        const seen = ["idle", "working", "review", "blocked", "conserve", "sleeping", "off"].map(name => { node.dataset.mood = name; return sample(); });
+        node.dataset.mood = "idle";
+        ["seat-speaking", "seat-receiving", "seat-lifted"].forEach(name => { node.classList.add(name); seen.push(sample()); node.classList.remove(name); });
+        node.dataset.mood = mood;
+        return seen;
+      });
+      assert.ok(new Set(check.map(entry => entry.face)).size === 10 && check.every(entry => /^face-[a-z]+$/.test(entry.face)), `${seat}: ${check.map(entry => entry.face).join()}`);
+      assert.ok(check.every(entry => entry.anims === 0), `${seat}: reduced motion animations ${JSON.stringify(check)}`);
+    }
+    // Duplicate providers render without ID collisions, unresolved url(#...) refs, or empty boxes.
+    const paint = await page.evaluate(() => {
+      const ids = [...document.querySelectorAll(".stage [id]")].map(node => node.id);
+      const refs = [];
+      for (const node of document.querySelectorAll(".bot-svg *")) {
+        for (const attr of ["fill", "stroke", "clip-path", "mask", "filter"]) {
+          const match = /^url\(#([^)]+)\)$/.exec((node.getAttribute(attr) || "").trim());
+          if (match) refs.push(match[1]);
+        }
+      }
+      const boxes = [...document.querySelectorAll(".bot-svg")].map(svg => {
+        const rect = svg.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+      return {
+        totalIds: ids.length,
+        uniqueIds: new Set(ids).size,
+        missingRefs: refs.filter(id => !document.getElementById(id)),
+        allVisible: boxes.length === 6 && boxes.every(Boolean)
+      };
+    });
+    assert.equal(paint.uniqueIds, paint.totalIds, `duplicate stage IDs: ${JSON.stringify(paint)}`);
+    assert.deepEqual(paint.missingRefs, []);
+    assert.equal(paint.allVisible, true);
+    // Every mascot (box, visible shell graphics, and working dots) keeps a safe gap from its card's .seat-model pill.
+    const matBounds = await page.locator(".mat").boundingBox();
+    const clearance = await page.evaluate(() => [...document.querySelectorAll(".seat")].map(seat => {
+      const zoom = seat.getBoundingClientRect().width / seat.offsetWidth;
+      const bot = seat.querySelector(".bot").getBoundingClientRect();
+      const label = seat.querySelector(".seat-model").getBoundingClientRect();
+      const shapes = [...seat.querySelectorAll(".bot-shell path, .bot-shell rect, .bot-shell circle, .bot-shell ellipse, .bot-halo")].map(el => el.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0);
+      const clear = shapes.every(r => r.right + 2 * zoom <= label.left || r.bottom + 2 * zoom <= label.top || r.top >= label.bottom);
+      const mood = seat.dataset.mood;
+      seat.dataset.mood = "working";
+      const dots = [...seat.querySelectorAll(".bot-busy circle")].map(dot => dot.getBoundingClientRect());
+      const dotsClear = dots.length === 3 && dots.every(dot => dot.right + 6 * zoom <= label.left || dot.bottom + 6 * zoom <= label.top);
+      seat.dataset.mood = mood;
+      return { seat: seat.dataset.seat, botTop: bot.top, botClear: bot.right + 2 * zoom <= label.left, shapesClear: shapes.length > 0 && clear, dotsClear };
+    }));
+    for (const item of clearance) {
+      assert.ok(item.botTop >= matBounds.y, `mascot clips past canvas top: ${JSON.stringify(item)}`);
+      assert.ok(item.botClear && item.shapesClear && item.dotsClear, `mascot crowds model label: ${JSON.stringify(item)}`);
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});

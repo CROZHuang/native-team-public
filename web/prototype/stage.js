@@ -406,59 +406,103 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
 
   // ---- Drawing --------------------------------------------------------------------------
 
+  // One paint palette per stage, even when several sessions use the same provider.
+  const botPaint = Object.entries({
+    "cat-shell": ["#bfe6ff", "#87b5ff", "#568eff", "#3862d9"],
+    "cat-glass": ["#0c193a", "#183265", "#214276"],
+    "sun-rays": ["#ffc06b", "#ff9852", "#f46a36", "#ce4d39"],
+    "sun-face": ["#fff8da", "#ffedc3", "#ffc890"],
+    "sprite-wings": ["#deffe8", "#6ce8c3", "#1baa9c"],
+    "sprite-shell": ["#d6ffda", "#6effce", "#2dcba7", "#158c8e"],
+    "sprite-glass": ["#08293a", "#08454f", "#0c5960"],
+  }).map(([name, colors]) => `<linearGradient id="stage-${name}" x2="0" y2="1">
+    ${colors.map((color, i) => `<stop offset="${i / (colors.length - 1)}" stop-color="${color}"/>`).join("")}
+  </linearGradient>`).join("");
+
+  // Draw the soft shells at twice the face resolution. The ten expressions below
+  // keep the same anchor in the 52 × 46 viewBox for every provider.
+  const paired = (part) => `${part}<g transform="translate(104 0) scale(-1 1)">${part}</g>`;
+  const edged = (d, paint) => `<path class="bot-rim" d="${d}"/><path d="${d}" fill="url(#stage-${paint})"/>`;
+  const paws = paired(`<g class="bot-foot">
+    <rect x="24" y="69" width="17" height="14" rx="7" fill="var(--bot-paw)"/>
+    <rect x="26" y="70" width="13" height="8" rx="4" fill="var(--bot-pad)" stroke="none"/>
+    <path d="M30 72h4" stroke="#fff" stroke-width="2"/>
+  </g>`);
+  const shells = {
+    codex: `${edged("M12 41Q13 34 16 31L14 14Q14 7 20 10L36 20Q52 16 68 20L84 10Q90 7 90 14L88 31Q92 36 92 45V58Q92 74 76 77Q52 80 28 77Q12 75 12 59Z", "cat-shell")}
+      ${paired(`<g class="bot-ear">
+        <path d="M20 18L31 25L21 30Z" fill="#2756b4" stroke-width="1.7"/>
+        <path d="M22 22L27 25L22 27Z" fill="#95f9ff" stroke="none"/>
+      </g>
+      <rect x="7" y="40" width="9.2" height="20" rx="4.5" fill="#578efe"/>
+      <rect x="8.5" y="43" width="5" height="10" rx="2.5" fill="#bceaff" stroke="none"/>`)}
+      <path d="M23 34Q25 27 41 26H56M62 26h.2" fill="none" stroke="#edfaff"/>
+      <rect x="19" y="32.5" width="66" height="38" rx="14" fill="#d4ebff" stroke="none"/>
+      <rect x="19" y="31" width="66" height="37" rx="14" fill="url(#stage-cat-glass)" stroke-width="2.6"/>
+      <path d="M22 46Q22 34 34 34H68L64 36L25 52H22Z" fill="#fff" opacity=".07" stroke="none"/>
+      ${paired(`<ellipse class="bot-cheek" cx="29" cy="56" rx="4.4" ry="2.4" fill="#7694f9" stroke="none"/>`)}`,
+    claude: `${edged("M41 16C43 4 61 4 64 16C75 8 86 17 83 29C97 28 101 44 91 51C101 60 93 75 81 72C80 85 64 86 59 77Q52 84 45 77C39 87 24 84 23 72C9 75 3 60 13 51C3 43 8 28 21 29C18 16 31 8 41 16Z", "sun-rays")}
+      <path d="M46 15Q52 9 58 15M13.5 41Q14 35 20 35M26 24Q27 18 34 20" fill="none" stroke="#ffe0a1"/>
+      <path d="M29 35Q38 24 52 28Q67 24 75 35C92 53 79 74 52 74C24 74 12 53 29 35Z" fill="url(#stage-sun-face)"/>
+      ${paired(`<g class="bot-cheek" stroke="none"><ellipse cx="30" cy="57" rx="4.4" ry="2.4" fill="#fa9471"/><circle cx="29" cy="56" r="1.2" fill="#fff7d0"/></g>`)}
+      <path class="bot-crest" d="M45 21h14M52 14v14M47 16l10 10M57 16L47 26"/>`,
+    agy: `<g transform="translate(2.08 -.13) scale(.96 .93)">
+      ${paired(`<g class="bot-wing">
+        ${edged("M28 40C19 40 11 34 6 29C4 43 6 51 13 54Q9 66 26 67Z", "sprite-wings")}
+        <path d="M10 41Q12 48 21 51L19 46Z" fill="#ebfff7" stroke="none"/>
+        <path d="M13 54L18 57" stroke-width="2.5"/>
+      </g>`)}
+      ${edged("M52 14C63 14 68 23 76 29C92 41 91 66 73 73Q64 76 60 77Q52 87 44 77C23 75 15 64 17.5 50C20 35 28 32 36 23Q43 14 52 14Z", "sprite-shell")}
+      <path d="M33 31Q38 24 44 22" stroke="#eefff9" fill="none"/>
+      <path d="M23 53C23 38 36 34 52 34S81 38 81 53S67 70 52 70S23 67 23 53Z" fill="url(#stage-sprite-glass)"/>
+      <path class="bot-star" d="M52 11Q54 21 65 24Q54 27 52 37Q50 27 39 24Q50 21 52 11Z" fill="#e3ffc4" stroke-width="2.4"/>
+      ${paired(`<ellipse class="bot-cheek" cx="32" cy="57" rx="4" ry="2.4" fill="#39bdaf" stroke="none"/>`)}
+    </g>`,
+    other: `<path d="M52 24V12"/><circle class="bot-orb" cx="52" cy="11" r="4.4" fill="#e7eefb"/>
+      <rect x="19" y="24" width="66" height="53" rx="22" fill="#6e7f9e"/>
+      <rect x="27" y="36" width="50" height="30" rx="15" fill="#131e38" stroke="none"/>`,
+  };
+
   function botMarkup(provider) {
     const key = String(provider || "").toLowerCase();
-    const kind = key === "claude" || key === "codex" || key === "agy" ? key : "other";
-    // Three dots run above the head of a mascot at work, just clear of whatever it wears there.
-    const dots = { claude: -4.2, codex: -4.2, agy: 2.4, other: -3.2 }[kind];
-    const body = {
-      claude: `<circle class="bot-ear" cx="7.5" cy="25" r="3.4"/><circle class="bot-ear" cx="44.5" cy="25" r="3.4"/>
-        <g class="bot-antenna"><path class="bot-stem" d="M26 12V7.2"/><path class="bot-crest" d="M26 2.2v6.6M22.7 5.5h6.6M23.7 3.2l4.6 4.6M28.3 3.2l-4.6 4.6"/></g>
-        <rect class="bot-shell" x="8" y="12" width="36" height="26.5" rx="13.2"/>
-        <path class="bot-gloss" d="M14.5 16.2c3-2 7-2.2 10.5-2"/>
-        <rect class="bot-visor" x="13" y="18" width="26" height="15" rx="7.2"/>`,
-      codex: `<rect class="bot-ear" x="5.5" y="21" width="4" height="9" rx="1.8"/><rect class="bot-ear" x="42.5" y="21" width="4" height="9" rx="1.8"/>
-        <g class="bot-antenna"><path class="bot-stem" d="M26 12V6.8"/><circle class="bot-orb" cx="26" cy="4.8" r="2.6"/></g>
-        <rect class="bot-shell" x="9" y="12" width="34" height="26.5" rx="6.5"/>
-        <path class="bot-gloss" d="M13 15h14"/>
-        <rect class="bot-visor" x="13" y="17.5" width="26" height="16" rx="4.2"/>`,
-      agy: `<path class="bot-ear" d="M9.5 22.5 5 26l4.5 4zM42.5 22.5 47 26l-4.5 4z"/>
-        <path class="bot-shell" d="M10 26.5C10 15.5 16.8 10 26 10s16 5.5 16 16.5c0 7.2-3.4 12-16 12s-16-4.8-16-12Z"/>
-        <path class="bot-star" d="M26 10.6c.4 1.8 1.5 2.9 3.3 3.3-1.8.4-2.9 1.5-3.3 3.3-.4-1.8-1.5-2.9-3.3-3.3 1.8-.4 2.9-1.5 3.3-3.3Z"/>
-        <rect class="bot-visor" x="13.5" y="18.5" width="25" height="15" rx="7.5"/>`,
-      other: `<g class="bot-antenna"><path class="bot-stem" d="M26 12V7"/><circle class="bot-orb" cx="26" cy="5.5" r="2.2"/></g>
-        <rect class="bot-shell" x="9.5" y="12" width="33" height="26.5" rx="11"/>
-        <rect class="bot-visor" x="13.5" y="18" width="25" height="15" rx="6.5"/>`,
+    const kind = Object.hasOwn(shells, key) ? key : "other";
+    const idle = {
+      codex: `<path class="bot-mouth" d="M23 27.3q1.5 2 3 0q1.5 2 3 0"/>`,
+      claude: `<path class="bot-eye" d="M23.6 27.2q2.4-1.3 4.8 0Q26 31 23.6 27.2"/><path class="bot-mouth" d="M23.2 28.8q1.4 1 2.8-.3q1.4 1.3 2.8.3"/>`,
+      agy: `<path class="bot-mouth" d="M24 26.6q2 2 4 0"/>`,
+      other: `<path class="bot-mouth" d="M23.5 29.4q2.5 1.9 5 0"/>`,
     }[kind];
+    const gap = { codex: 6.7, claude: 6.75, agy: 5.7, other: 5.5 }[kind];
+    const eyes = [26 - gap, 26 + gap].map((x) => `
+      <rect class="bot-eye" x="${x - 2}" y="21.3" width="4" height="6.4" rx="2"/>
+      <circle class="bot-spark" cx="${x - .5}" cy="22.9" r=".85"/>`).join("");
+    const dots = kind === "other" ? -3.2 : -1.2;
     return `<span class="bot bot-${kind}" aria-hidden="true">
       <svg class="bot-svg" viewBox="0 0 52 46" focusable="false">
         <ellipse class="bot-shadow" cx="26" cy="41.5" rx="13.5" ry="2.6"/>
-        <rect class="bot-foot" x="15.5" y="36.5" width="7" height="5.5" rx="2.75"/>
-        <rect class="bot-foot" x="29.5" y="36.5" width="7" height="5.5" rx="2.75"/>
+        ${kind === "agy" ? '<ellipse class="bot-halo" cx="26" cy="41" rx="7" ry="1.3"/>' : ""}
         <g class="bot-head">
-          ${body}
+          <g class="bot-shell" transform="scale(.5)">${shells[kind]}</g>
           <g class="bot-face face-idle">
-            <g class="bot-blink">
-              <ellipse class="bot-eye" cx="20.5" cy="24.8" rx="2.3" ry="2.8"/><circle class="bot-spark" cx="19.8" cy="23.6" r=".85"/>
-              <ellipse class="bot-eye" cx="31.5" cy="24.8" rx="2.3" ry="2.8"/><circle class="bot-spark" cx="30.8" cy="23.6" r=".85"/>
-            </g>
-            <path class="bot-mouth" d="M23.5 29.4q2.5 1.9 5 0"/>
+            <g class="bot-blink">${eyes}</g>
+            ${idle}
           </g>
           <g class="bot-face face-working">
             <g class="bot-scan">
               <rect class="bot-eye" x="17.4" y="23.2" width="6.2" height="2.7" rx="1.35"/>
               <rect class="bot-eye" x="28.4" y="23.2" width="6.2" height="2.7" rx="1.35"/>
             </g>
-            <path class="bot-mouth" d="M24 29.7h4"/>
+            ${kind === "codex" ? '<rect class="bot-cursor" x="23" y="29" width="6" height="1.6" rx=".8"/>' : '<path class="bot-mouth" d="M24 29.2h4"/>'}
             <g class="bot-busy"><circle cx="18.6" cy="${dots}" r="2.7"/><circle cx="26" cy="${dots}" r="2.7"/><circle cx="33.4" cy="${dots}" r="2.7"/></g>
           </g>
           <g class="bot-face face-review">
-            <circle class="bot-eye" cx="20.2" cy="25.2" r="3.3"/><circle class="bot-spark" cx="19.1" cy="23.9" r="1.1"/>
+            <path class="bot-lens" d="M16.6 28.6l-3.4 3.5"/><circle class="bot-lens" cx="20.2" cy="25.2" r="5.1"/>
+            <circle class="bot-eye" cx="20.2" cy="25.2" r="2.6"/><circle class="bot-spark" cx="19.1" cy="23.9" r="1.1"/>
             <path class="bot-mouth" d="M28.6 26.6q2.9-1.8 5.8 0M28 20.9q3.2-1.6 6.6 .1M23.8 30.3q2.2 1.1 4.4-.5"/>
           </g>
           <g class="bot-face face-blocked">
             <path class="bot-mouth" d="M18.2 22.5l4.2 2.3-4.2 2.3M33.8 22.5l-4.2 2.3 4.2 2.3M22.5 29.9q1.8-1.4 3.5 0t3.5 0"/>
-            <g class="bot-pip"><circle cx="43.5" cy="9" r="5.5"/><path d="M43.5 6.3v3.2M43.5 11.4v.4"/></g>
+            <g class="bot-pip"><circle cx="43.5" cy="6" r="5.5"/><path d="M43.5 3.3v3.2M43.5 8.4v.4"/></g>
           </g>
           <g class="bot-face face-conserve">
             <path class="bot-brow" d="M18.2 22.3l4.6-1.9M34.6 22.3l-4.6-1.9"/>
@@ -484,13 +528,14 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
           <g class="bot-face face-receiving">
             <path class="bot-starry" d="M20.3 20.5l1.25 2.65 2.65 1.25-2.65 1.25-1.25 2.65-1.25-2.65-2.65-1.25 2.65-1.25ZM31.7 20.5l1.25 2.65 2.65 1.25-2.65 1.25-1.25 2.65-1.25-2.65-2.65-1.25 2.65-1.25Z"/>
             <path class="bot-mouth" d="M22.6 29.6q3.4 2.6 6.8 0"/>
-            <path class="bot-tick" d="M40.9 8.6l1.5-3.2M45 11.6l3.1-2.2M46.4 16.2l3.6-.5"/>
+            <path class="bot-tick" d="M36 4l1.2-3.2M40.5 5.5l3-2.5M45 8l3.6-1"/>
           </g>
           <g class="bot-face face-lifted">
             <circle class="bot-ring" cx="20.5" cy="24.8" r="2.7"/><circle class="bot-ring" cx="31.5" cy="24.8" r="2.7"/>
             <ellipse class="bot-ring" cx="26" cy="29.6" rx="1.9" ry="2.2"/>
           </g>
         </g>
+        ${kind === "agy" ? "" : `<g class="bot-shell" transform="scale(.5)">${paws}</g>`}
       </svg>
     </span>`;
   }
@@ -524,6 +569,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
         <div class="world">
           <svg class="mat-lines" aria-hidden="true" focusable="false">
             <defs>
+              ${botPaint}
               ${["message", "task", "decision"].map((type) => `<marker id="stage-tip-${type}" class="tip tip-${type}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0.8 9.5 5 0 9.2z"/></marker>`).join("")}
             </defs>
             <g class="arcs"></g><g class="flights"></g>
