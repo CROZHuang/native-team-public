@@ -24,6 +24,7 @@ from native_team.resume import (
     inspect_resume,
     run_interactive_tui,
     save_session_binding,
+    wt_window_target,
 )
 from native_team.schema import migrate
 from native_team.startup import session_start
@@ -199,6 +200,7 @@ class ResumeFeatureTests(unittest.TestCase):
         agy_plan = build_member_launch_plan(
             by_alias["peer-offline"],
             team["name"],
+            team_id=team["id"],
             windows=True,
             bins=bins,
             wt_bin="wt.exe",
@@ -211,7 +213,20 @@ class ResumeFeatureTests(unittest.TestCase):
         self.assertNotIn(";", agy_plan["prompt"])
         self.assertNotIn("\n", agy_plan["prompt"])
         self.assertEqual(agy_plan["launcher"], "wt")
-        self.assertEqual(agy_plan["launch_argv"][:4], ["wt.exe", "-w", "0", "new-tab"])
+        expected_win = wt_window_target(team["name"], team_id=team["id"], project=team["project"])
+        self.assertTrue(expected_win.startswith("nt-coreteam-"))
+        self.assertEqual(agy_plan["launch_argv"][:4], ["wt.exe", "-w", expected_win, "new-tab"])
+
+        current_win_plan = build_member_launch_plan(
+            by_alias["peer-offline"],
+            team["name"],
+            team_id=team["id"],
+            window_mode="current",
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+        )
+        self.assertEqual(current_win_plan["launch_argv"][:4], ["wt.exe", "-w", "0", "new-tab"])
         # Verify Base64 UTF-16LE roundtrip preserves Chinese prompt & checkout path with zero raw semicolons
         self.assertTrue(agy_plan["encoded_command"].isascii())
         self.assertNotIn(";", agy_plan["encoded_command"])
@@ -223,6 +238,7 @@ class ResumeFeatureTests(unittest.TestCase):
         codex_plan = build_member_launch_plan(
             by_alias["codex-worker"],
             team["name"],
+            codex_mode="cli",
             windows=False,
             bins=bins,
         )
@@ -267,6 +283,111 @@ class ResumeFeatureTests(unittest.TestCase):
         )
         self.assertEqual(in_place_res[0]["mode"], "in_place")
         self.assertEqual(runs[0], codex_plan["cli_argv"])
+
+    def test_per_team_wt_window_batching_and_codex_desktop_deeplink(self):
+        snap = inspect_resume(
+            self.state,
+            agy_home=self.agy_home,
+            codex_desktop={"installed": True, "running": False},
+        )
+        team_a = snap["teams"][0]
+        by_alias = {m["alias"]: m for m in team_a["members"]}
+        bins = {"agy": "agy.exe", "codex": "codex.exe", "claude": "claude.exe"}
+
+        # 1. CJK team names get distinct, pure-ASCII `nt-<digest8>` window IDs
+        win_ops = wt_window_target("系统运维", team_id="50d0fed9-5aad-451c-9e05-cbc668decb22")
+        win_game = wt_window_target("游戏开发", team_id="99887766-5544-4332-8110-aabbccddeeff")
+        self.assertEqual(win_ops, "nt-50d0fed9")
+        self.assertEqual(win_game, "nt-99887766")
+        self.assertNotEqual(win_ops, win_game)
+
+        # 2. Build 2 tabs for Team A, 1 tab for Team B, plus 1 Codex Desktop deep-link plan
+        p_a1 = build_member_launch_plan(
+            by_alias["peer-offline"],
+            "系统运维",
+            team_id="50d0fed9-5aad-451c-9e05-cbc668decb22",
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+        )
+        p_a2 = build_member_launch_plan(
+            by_alias["peer-pending"],
+            "系统运维",
+            team_id="50d0fed9-5aad-451c-9e05-cbc668decb22",
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+        )
+        p_b1 = build_member_launch_plan(
+            by_alias["claude-system"],
+            "游戏开发",
+            team_id="99887766-5544-4332-8110-aabbccddeeff",
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+        )
+        p_codex_desk = build_member_launch_plan(
+            by_alias["codex-worker"],
+            "游戏开发",
+            team_id="99887766-5544-4332-8110-aabbccddeeff",
+            codex_mode="auto",
+            codex_desktop={"installed": True, "running": False},
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+        )
+        self.assertEqual(p_codex_desk["launcher"], "codex_desktop")
+        self.assertEqual(p_codex_desk["deep_link"], f"codex://threads/{self.codex_uuid}")
+        self.assertIsNone(p_codex_desk["wt_window"])
+
+        # Non-UUID session_id must NEVER build a codex:// URI (prevents query injection) -> falls back to `codex app`
+        unsafe_member = {**by_alias["codex-worker"], "session_id": "not-a-uuid"}
+        p_codex_fallback = build_member_launch_plan(
+            unsafe_member,
+            "游戏开发",
+            codex_mode="desktop",
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+        )
+        self.assertEqual(p_codex_fallback["launcher"], "codex_app")
+        self.assertIsNone(p_codex_fallback["deep_link"])
+        self.assertEqual(p_codex_fallback["launch_argv"][:2], ["codex.exe", "app"])
+
+        # Explicit codex_mode='cli' puts Codex inside the team's wt.exe window instead of Desktop
+        p_codex_cli = build_member_launch_plan(
+            by_alias["codex-worker"],
+            "游戏开发",
+            team_id="99887766-5544-4332-8110-aabbccddeeff",
+            codex_mode="cli",
+            codex_desktop={"installed": True, "running": True},
+            windows=True,
+            bins=bins,
+            wt_bin="wt.exe",
+        )
+        self.assertEqual(p_codex_cli["launcher"], "wt")
+        self.assertEqual(p_codex_cli["wt_window"], "nt-99887766")
+
+        # 3. Execute all 4 plans together:
+        #    - Team A's 2 tabs MUST batch into 1 atomic `wt.exe -w nt-50d0fed9 new-tab ... ; new-tab ...` call
+        #    - Team B's 1 tab MUST run in a separate `wt.exe -w nt-99887766 new-tab ...` call
+        #    - Codex Desktop MUST dispatch via `open_url` without touching `wt.exe`!
+        popens = []
+        opened_urls = []
+        results = execute_launch_plans(
+            [p_a1, p_codex_desk, p_a2, p_b1],
+            popen=lambda argv, **kw: popens.append(argv),
+            open_url=opened_urls.append,
+        )
+        self.assertEqual([r["mode"] for r in results], ["wt_tab", "codex_desktop", "wt_tab", "wt_tab"])
+        self.assertEqual(opened_urls, [f"codex://threads/{self.codex_uuid}"])
+        self.assertEqual(len(popens), 2)
+        self.assertEqual(popens[0][:3], ["wt.exe", "-w", "nt-50d0fed9"])
+        self.assertIn(";", popens[0])
+        self.assertEqual(popens[0].count("new-tab"), 2)
+        self.assertEqual(popens[1][:3], ["wt.exe", "-w", "nt-99887766"])
+        self.assertNotIn(";", popens[1])
+        self.assertEqual(popens[1].count("new-tab"), 1)
 
     def test_interactive_tui_navigation_conversation_binding_and_launch(self):
         extra_conv = "77777777-6666-4555-8444-333333333333"

@@ -276,6 +276,18 @@ def main():
         action="store_true",
         help="Run a single resumed session directly in the current terminal",
     )
+    resume.add_argument(
+        "--window-mode",
+        choices=("team", "current"),
+        default="team",
+        help="Windows Terminal grouping: 'team' (default, dedicated window per team) or 'current' (-w 0)",
+    )
+    resume.add_argument(
+        "--codex-mode",
+        choices=("auto", "desktop", "cli"),
+        default="auto",
+        help="How to open explicitly selected Codex sessions: 'auto' (Desktop deep-link if installed, else CLI), 'desktop', or 'cli'",
+    )
     ui = commands.add_parser("ui", help="Open the local read-only team workbench")
     ui.add_argument(
         "--port",
@@ -699,6 +711,8 @@ def main():
                     as_json=args.json,
                     no_services=args.no_services,
                     in_place=args.in_place,
+                    window_mode=args.window_mode,
+                    codex_mode=args.codex_mode,
                 )
             )
         elif args.command == "version":

@@ -6,6 +6,7 @@ without writing plaintext conversation UUIDs into the shared team ledger.
 
 import base64
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,11 @@ from .store import TeamError
 
 RESUME_BINDINGS_FILE = "resume-sessions.json"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
+STRICT_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"
+)
+WINDOW_MODES = ("team", "current")
+CODEX_MODES = ("auto", "desktop", "cli")
 AGY_LIST_ROW_RE = re.compile(
     r"^([0-9a-fA-F]{8}-[0-9a-fA-F-]{27,})\s+"
     r"(\S+(?:\s+[KMGT]?B)?)\s+"
@@ -170,6 +176,59 @@ def find_wt_binary():
         if candidate.exists():
             return str(candidate)
     return None
+
+
+def wt_window_target(team_name, *, team_id=None, project="", window_mode="team"):
+    """Return Windows Terminal `-w` target: per-team dedicated window (`nt-...`) or `0`."""
+    if window_mode == "current":
+        return "0"
+    slug = re.sub(r"[^a-z0-9]+", "-", (team_name or "").lower()).strip("-")[:20]
+    id_hex = re.sub(r"[^0-9a-f]", "", (team_id or "").lower())[:8]
+    digest8 = (
+        id_hex
+        if len(id_hex) == 8
+        else hashlib.sha256(f"{project}\0{team_id or team_name}".encode()).hexdigest()[:8]
+    )
+    return f"nt-{slug}-{digest8}" if slug else f"nt-{digest8}"
+
+
+def detect_codex_desktop():
+    """Lightweight stdlib check for Codex Desktop protocol (`codex://`) and running UI process."""
+    if os.name == "nt":
+        import winreg
+
+        installed = False
+        for root, subkey in (
+            (winreg.HKEY_CLASSES_ROOT, "codex"),
+            (winreg.HKEY_CURRENT_USER, r"Software\Classes\codex"),
+        ):
+            try:
+                with winreg.OpenKey(root, subkey) as key:
+                    winreg.QueryValueEx(key, "URL Protocol")
+                    installed = True
+                    break
+            except OSError:
+                continue
+        running_ui = False
+        if installed:
+            try:
+                from .win_proc import process_image_path, snapshot_tree
+
+                for pid, (_, exe) in snapshot_tree().items():
+                    if exe.lower() == "chatgpt.exe":
+                        img = (process_image_path(pid) or "").lower()
+                        if "openai.codex_" in img:
+                            running_ui = True
+                            break
+            except Exception:
+                running_ui = False
+        return {"installed": installed, "running": running_ui}
+    if sys.platform == "darwin":
+        return {
+            "installed": Path("/Applications/Codex.app").is_dir(),
+            "running": False,
+        }
+    return {"installed": False, "running": False}
 
 
 def discover_agy_candidates(agy_home=None):
@@ -418,12 +477,13 @@ def resolve_member_sessions(db, state, members, *, agy_home=None):
     return resolved
 
 
-def inspect_resume(state, *, project=None, agy_home=None):
+def inspect_resume(state, *, project=None, agy_home=None, codex_desktop=None):
     """Build a complete read-only snapshot of teams, live lock/wait states, and resolved session IDs."""
     state_dir = Path(state).expanduser().resolve()
     proj_filter = str(project_path(state_dir, project)) if project is not None else None
     mon = monitor_summary(state_dir)
     monitor_ok = bool(mon.get("running"))
+    desktop = detect_codex_desktop() if codex_desktop is None else dict(codex_desktop)
     try:
         quota_enabled = bool(read_json(state_dir / "quota/config.json", 4096).get("enabled"))
     except (FileNotFoundError, OSError, ValueError):
@@ -435,6 +495,7 @@ def inspect_resume(state, *, project=None, agy_home=None):
                 "state": str(state_dir),
                 "monitor": mon,
                 "quota_enabled": quota_enabled,
+                "codex_desktop": desktop,
                 "teams": [],
             }
         try:
@@ -563,6 +624,11 @@ def inspect_resume(state, *, project=None, agy_home=None):
                         "session_source": res_info.get("session_source")
                         if "session_source" in res_info
                         else res_info.get("source"),
+                        **(
+                            {"codex_desktop": desktop}
+                            if prov == "codex"
+                            else {}
+                        ),
                     }
                 )
 
@@ -573,6 +639,9 @@ def inspect_resume(state, *, project=None, agy_home=None):
                     "purpose": trow["purpose"],
                     "project": trow["project"],
                     "state": trow["state"],
+                    "wt_window": wt_window_target(
+                        trow["name"], team_id=tid, project=trow["project"]
+                    ),
                     "active_count": active_count,
                     "online_count": online_count,
                     "offline_count": offline_count,
@@ -586,6 +655,7 @@ def inspect_resume(state, *, project=None, agy_home=None):
         "state": str(state_dir),
         "monitor": mon,
         "quota_enabled": quota_enabled,
+        "codex_desktop": desktop,
         "teams": teams_out,
     }
 
@@ -636,11 +706,19 @@ def build_member_launch_plan(
     member,
     team_name,
     *,
+    team_id=None,
+    window_mode="team",
+    codex_mode="auto",
+    codex_desktop=None,
     windows=None,
     bins=None,
     wt_bin=None,
 ):
     """Construct CLI argv, terminal launcher argv, and copyable command for one member."""
+    if window_mode not in WINDOW_MODES:
+        raise TeamError(f"Unsupported window mode: {window_mode}")
+    if codex_mode not in CODEX_MODES:
+        raise TeamError(f"Unsupported codex mode: {codex_mode}")
     windows = (os.name == "nt") if windows is None else windows
     provider = member["provider"]
     alias = member["alias"]
@@ -649,6 +727,20 @@ def build_member_launch_plan(
     session_id = member.get("session_id")
     binary = (bins or {}).get(provider) or find_provider_binary(provider)
     prompt = reconnect_prompt(provider, project, alias, windows=windows)
+    wt_window = (
+        wt_window_target(team_name, team_id=team_id, project=project, window_mode=window_mode)
+        if windows
+        else None
+    )
+    deep_link = None
+
+    desktop_info = (
+        member.get("codex_desktop") if codex_desktop is None else codex_desktop
+    )
+    desktop_installed = bool((desktop_info or {}).get("installed"))
+    use_codex_desktop = provider == "codex" and (
+        codex_mode == "desktop" or (codex_mode == "auto" and desktop_installed)
+    )
 
     if provider == "agy":
         cli_argv = (
@@ -679,7 +771,28 @@ def build_member_launch_plan(
     if not session_id:
         banner.append(f"重连指令: {prompt}")
 
-    if windows:
+    if use_codex_desktop:
+        encoded = None
+        wt_window = None
+        if session_id and STRICT_UUID_RE.fullmatch(session_id):
+            deep_link = f"codex://threads/{session_id}"
+            launcher = "codex_desktop"
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            launch_argv = [deep_link] if windows else [opener, deep_link]
+            copyable = (
+                f"Start-Process {_ps_single_quote(deep_link)}"
+                if windows
+                else f"{opener} {shlex.quote(deep_link)}"
+            )
+        else:
+            launcher = "codex_app"
+            launch_argv = [binary, "app", checkout]
+            copyable = (
+                f"& {_ps_single_quote(binary)} app {_ps_single_quote(checkout)}"
+                if windows
+                else shlex.join([binary, "app", checkout])
+            )
+    elif windows:
         encoded = powershell_encoded_command(checkout, tab_title, banner, cli_argv)
         ps_argv = [
             "powershell.exe",
@@ -694,7 +807,7 @@ def build_member_launch_plan(
             launch_argv = [
                 resolved_wt,
                 "-w",
-                "0",
+                wt_window,
                 "new-tab",
                 "--title",
                 tab_title.replace(";", r"\;"),
@@ -705,6 +818,7 @@ def build_member_launch_plan(
         else:
             launcher = "powershell"
             launch_argv = ps_argv
+            wt_window = None
         copyable = (
             f"Set-Location -LiteralPath {_ps_single_quote(checkout)}; & "
             + " ".join(_ps_single_quote(part) for part in cli_argv)
@@ -731,6 +845,8 @@ def build_member_launch_plan(
         "member_id": member["member_id"],
         "alias": alias,
         "provider": provider,
+        "team_name": team_name,
+        "team_id": team_id,
         "project": project,
         "checkout": checkout,
         "session_id": session_id,
@@ -739,6 +855,8 @@ def build_member_launch_plan(
         "cli_argv": cli_argv,
         "launcher": launcher,
         "launch_argv": launch_argv,
+        "wt_window": wt_window,
+        "deep_link": deep_link,
         "encoded_command": encoded,
         "copyable": copyable,
     }
@@ -780,15 +898,23 @@ def ensure_monitor_running(state, *, codex_bin=None, dry_run=False, popen=subpro
     return {"already_running": False, "started": True, "running": False, "command": cmd}
 
 
-def execute_launch_plans(plans, *, dry_run=False, in_place=False, popen=subprocess.Popen, run=subprocess.run):
-    """Spawn or print each member's launch plan."""
+def execute_launch_plans(
+    plans,
+    *,
+    dry_run=False,
+    in_place=False,
+    popen=subprocess.Popen,
+    run=subprocess.run,
+    open_url=None,
+):
+    """Spawn or print each member's launch plan, batching per-team `wt.exe` tabs atomically."""
     results = []
     if dry_run:
         for plan in plans:
             results.append({**plan, "launched": False, "mode": "dry_run"})
         return results
 
-    if in_place and len(plans) == 1:
+    if in_place and len(plans) == 1 and plans[0]["launcher"] not in {"codex_desktop", "codex_app"}:
         plan = plans[0]
         cwd = plan["checkout"] if Path(plan["checkout"]).is_dir() else None
         completed = run(plan["cli_argv"], cwd=cwd, check=False)
@@ -802,14 +928,51 @@ def execute_launch_plans(plans, *, dry_run=False, in_place=False, popen=subproce
         )
         return results
 
-    for idx, plan in enumerate(plans):
+    if open_url is None and hasattr(os, "startfile"):
+        open_url = os.startfile
+
+    # Pre-group Windows Terminal plans by (wt_bin, wt_window) so all tabs of one team open in
+    # a single atomic `wt.exe -w <window> new-tab ... ; new-tab ...` call without IPC races.
+    wt_groups = {}
+    for plan in plans:
+        if plan["launcher"] == "wt" and len(plan["launch_argv"]) >= 4:
+            gkey = (plan["launch_argv"][0], plan["launch_argv"][2])
+            wt_groups.setdefault(gkey, []).append(plan)
+    launched_wt_groups = set()
+
+    for plan in plans:
         launcher = plan["launcher"]
         cwd = plan["checkout"] if Path(plan["checkout"]).is_dir() else None
         if launcher == "wt":
-            popen(plan["launch_argv"], cwd=cwd)
-            if idx + 1 < len(plans):
-                time.sleep(0.15)
+            gkey = (plan["launch_argv"][0], plan["launch_argv"][2])
+            if gkey not in launched_wt_groups:
+                launched_wt_groups.add(gkey)
+                group = wt_groups[gkey]
+                combined = [gkey[0], "-w", gkey[1]]
+                for g_idx, g_plan in enumerate(group):
+                    if g_idx > 0:
+                        combined.append(";")
+                    combined.extend(g_plan["launch_argv"][3:])
+                first_cwd = (
+                    group[0]["checkout"] if Path(group[0]["checkout"]).is_dir() else None
+                )
+                popen(combined, cwd=first_cwd)
             results.append({**plan, "launched": True, "mode": "wt_tab"})
+        elif launcher == "codex_desktop":
+            link = plan.get("deep_link") or plan["launch_argv"][-1]
+            try:
+                if open_url is not None:
+                    open_url(link)
+                else:
+                    popen(plan["launch_argv"], cwd=cwd)
+                results.append({**plan, "launched": True, "mode": "codex_desktop"})
+            except OSError:
+                fallback_cmd = [plan["cli_argv"][0], "app", plan["checkout"]]
+                popen(fallback_cmd, cwd=cwd)
+                results.append({**plan, "launched": True, "mode": "codex_app"})
+        elif launcher == "codex_app":
+            popen(plan["launch_argv"], cwd=cwd)
+            results.append({**plan, "launched": True, "mode": "codex_app"})
         elif launcher == "powershell":
             flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
             popen(plan["launch_argv"], cwd=cwd, creationflags=flags)
@@ -844,6 +1007,11 @@ def _status_badge(member):
     if st == "unknown":
         return "锁状态未知 (默认不自动拉起)"
     if st == "codex_monitored":
+        cdesk = member.get("codex_desktop") or {}
+        if cdesk.get("running"):
+            return "Codex Desktop 已打开 · monitor 托管"
+        if cdesk.get("installed"):
+            return "Codex Desktop 可唤起 · monitor 托管"
         return "后台 monitor 托管"
     if st == "codex_unmonitored":
         return "monitor 未运行"
@@ -1003,6 +1171,8 @@ def run_interactive_tui(
     no_services=False,
     dry_run=False,
     in_place=False,
+    window_mode="team",
+    codex_mode="auto",
     agy_home=None,
     read_key=_read_key,
     out=None,
@@ -1045,8 +1215,9 @@ def run_interactive_tui(
             mon_running = snapshot["monitor"].get("running")
             mon_str = "\x1b[32m运行中\x1b[0m" if mon_running else "\x1b[33m未运行 (恢复时将自动启动)\x1b[0m"
             quota_str = "\x1b[32m已启用\x1b[0m" if snapshot["quota_enabled"] else "\x1b[33m未启用\x1b[0m"
+            win_str = "按团队专属窗口" if window_mode == "team" else "并入当前窗口 (-w 0)"
             out.write("\x1b[1;36mNative Team · Resume (团队与会话快速恢复)\x1b[0m\n")
-            out.write(f"后台服务: monitor [{mon_str}] · quota [{quota_str}]\n")
+            out.write(f"后台服务: monitor [{mon_str}] · quota [{quota_str}] · 窗口策略: [{win_str} (按 w 切换)]\n")
             out.write("  ↑/↓ 选择团队 · Enter 查看/选择成员 · a 一键恢复全部掉线会话 · r 刷新 · q 退出\n\n")
             for idx, t in enumerate(teams):
                 pointer = "\x1b[1;32m❯\x1b[0m" if idx == team_idx else " "
@@ -1077,6 +1248,8 @@ def run_interactive_tui(
                     return 0
                 team_idx = min(team_idx, len(teams) - 1)
                 auto_monitor = not no_services and not snapshot["monitor"].get("running")
+            elif key == "w":
+                window_mode = "current" if window_mode == "team" else "team"
             elif key == "a":
                 plans = []
                 for t in teams:
@@ -1084,7 +1257,15 @@ def run_interactive_tui(
                         continue
                     for m in t["members"]:
                         if m["default_selected"]:
-                            plans.append(build_member_launch_plan(m, t["name"]))
+                            plans.append(
+                                build_member_launch_plan(
+                                    m,
+                                    t["name"],
+                                    team_id=t["id"],
+                                    window_mode=window_mode,
+                                    codex_mode=codex_mode,
+                                )
+                            )
                 _clear_screen(out)
                 if not no_services and not snapshot["monitor"].get("running"):
                     mres = ensure_monitor_running(state, dry_run=dry_run)
@@ -1122,6 +1303,8 @@ def run_interactive_tui(
             elif not no_services:
                 chk_m = "[x]" if auto_monitor else "[ ]"
                 out.write(f"后台 monitor: \x1b[33m{chk_m} 启动时自动补拉后台 monitor (按 m 切换)\x1b[0m\n")
+            win_str = f"按团队专属窗口 ({team.get('wt_window')})" if window_mode == "team" else "并入当前窗口 (-w 0)"
+            out.write(f"窗口策略: {win_str} (按 w 切换) · Codex 打开方式: {codex_mode} (按 c 切换 auto/desktop/cli)\n")
             out.write(
                 "  ↑/↓ 移动 · Space 勾选/取消 · b 指定会话UUID · a 全选掉线 · Enter 恢复已选 · "
                 + ("q 退出\n\n" if pinned_team else "Esc 返回团队列表 · q 退出\n\n")
@@ -1167,6 +1350,10 @@ def run_interactive_tui(
                 notice = f"已重置为仅勾选掉线活动成员（{len(selected_ids)} 个）。"
             elif key == "m" and not no_services and not snapshot["monitor"].get("running"):
                 auto_monitor = not auto_monitor
+            elif key == "w":
+                window_mode = "current" if window_mode == "team" else "team"
+            elif key == "c":
+                codex_mode = {"auto": "desktop", "desktop": "cli", "cli": "auto"}[codex_mode]
             elif key == "b" and members:
                 cur = members[member_idx]
                 if cur["provider"] == "agy":
@@ -1221,7 +1408,16 @@ def run_interactive_tui(
                         out.write("已启动后台 Native Team monitor 服务。\n")
                     elif mres.get("dry_run"):
                         out.write("Dry-run monitor: " + " ".join(mres["command"]) + "\n")
-                plans = [build_member_launch_plan(m, team["name"]) for m in chosen_members]
+                plans = [
+                    build_member_launch_plan(
+                        m,
+                        team["name"],
+                        team_id=team["id"],
+                        window_mode=window_mode,
+                        codex_mode=codex_mode,
+                    )
+                    for m in chosen_members
+                ]
                 launched = execute_launch_plans(plans, dry_run=dry_run, in_place=in_place)
                 _print_launch_summary(launched, dry_run=dry_run, out=out)
                 return 0
@@ -1238,13 +1434,18 @@ def _print_launch_summary(results, *, dry_run=False, out=None):
     for item in results:
         sid = item["session_id"] or "(未指定 UUID，打开交互界面)"
         mode = item.get("mode", "")
-        out.write(f"  · {item['alias']} [{item['provider']}] -> session={sid} ({mode})\n")
+        win_tag = f", window={item['wt_window']}" if item.get("wt_window") else ""
+        out.write(
+            f"  · {item['alias']} [{item['provider']}] -> session={sid} ({mode}{win_tag})\n"
+        )
         if dry_run or not item.get("launched"):
             out.write(f"    命令: {item['copyable']}\n")
     out.flush()
 
 
-def _print_non_interactive_overview(snapshot, *, team_filter=None):
+def _print_non_interactive_overview(
+    snapshot, *, team_filter=None, window_mode="team", codex_mode="auto"
+):
     teams = snapshot["teams"]
     if team_filter:
         teams = [
@@ -1269,7 +1470,13 @@ def _print_non_interactive_overview(snapshot, *, team_filter=None):
             mark = "[待恢复]" if m["default_selected"] else "[已在线]" if m["online_state"].startswith("online") or m["online_state"] == "codex_monitored" else f"[{m['state']}]"
             print(f"  {mark} {m['alias']} [{m['provider']}]: {_status_badge(m)} · {_session_badge(m)}")
             if m["default_selected"]:
-                plan = build_member_launch_plan(m, t["name"])
+                plan = build_member_launch_plan(
+                    m,
+                    t["name"],
+                    team_id=t["id"],
+                    window_mode=window_mode,
+                    codex_mode=codex_mode,
+                )
                 print(f"    恢复命令: {plan['copyable']}")
 
 
@@ -1285,6 +1492,8 @@ def run_resume_cli(
     as_json=False,
     no_services=False,
     in_place=False,
+    window_mode="team",
+    codex_mode="auto",
     agy_home=None,
 ):
     """Entry point for `native-team resume` across interactive TUI and scriptable CLI modes."""
@@ -1315,6 +1524,8 @@ def run_resume_cli(
             no_services=no_services,
             dry_run=dry_run,
             in_place=in_place,
+            window_mode=window_mode,
+            codex_mode=codex_mode,
             agy_home=agy_home,
         )
 
@@ -1336,7 +1547,7 @@ def run_resume_cli(
         for t in teams:
             for m in t["members"]:
                 if m["alias"] in alias_set:
-                    selected_pairs.append((t["name"], m))
+                    selected_pairs.append((t, m))
                     found_aliases.add(m["alias"])
         missing = sorted(alias_set - found_aliases)
         if missing:
@@ -1347,14 +1558,23 @@ def run_resume_cli(
                 continue
             for m in t["members"]:
                 if m["default_selected"]:
-                    selected_pairs.append((t["name"], m))
+                    selected_pairs.append((t, m))
 
     monitor_action = None
     if (explicit_action or dry_run) and not no_services:
         if not snapshot["monitor"].get("running"):
             monitor_action = ensure_monitor_running(state_dir, dry_run=dry_run or not explicit_action)
 
-    plans = [build_member_launch_plan(m, tname) for tname, m in selected_pairs]
+    plans = [
+        build_member_launch_plan(
+            m,
+            t_obj["name"],
+            team_id=t_obj["id"],
+            window_mode=window_mode,
+            codex_mode=codex_mode,
+        )
+        for t_obj, m in selected_pairs
+    ]
     results = (
         execute_launch_plans(plans, dry_run=dry_run, in_place=in_place)
         if explicit_action or dry_run
@@ -1369,7 +1589,13 @@ def run_resume_cli(
             "teams": teams,
             "monitor_action": monitor_action,
             "plans": results if (explicit_action or dry_run) else [
-                build_member_launch_plan(m, t["name"])
+                build_member_launch_plan(
+                    m,
+                    t["name"],
+                    team_id=t["id"],
+                    window_mode=window_mode,
+                    codex_mode=codex_mode,
+                )
                 for t in teams
                 for m in t["members"]
                 if m["default_selected"]
@@ -1386,5 +1612,7 @@ def run_resume_cli(
         _print_launch_summary(results, dry_run=dry_run)
         return 0
 
-    _print_non_interactive_overview(snapshot, team_filter=team)
+    _print_non_interactive_overview(
+        snapshot, team_filter=team, window_mode=window_mode, codex_mode=codex_mode
+    )
     return 0
