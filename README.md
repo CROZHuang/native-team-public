@@ -85,9 +85,13 @@ tracks account-level limits across enrolled teammates and standalone interactive
 - **Account-wide pooling and fallbacks**: Enrolled sessions share the freshest reading
   from the same verified account (or an owner-confirmed `quota/claude-shared-account.json`
   group). Unenrolled standalone agy and Claude Code status-line callbacks also contribute
-  fresh account windows without enrolling those conversations. When no persistent Codex
-  control socket is running, the collector falls back to `codex app-server --listen stdio://`
-  without making a model call.
+  fresh account windows without enrolling those conversations. Account windows merge per
+  bucket with per-window observation times so a stale repaint of one window cannot lift a
+  lower or exhausted sibling bucket in the same reset cycle, while new resets and genuine
+  drops take effect immediately. A standalone Claude window whose reset has passed, or one
+  without a reset time that is over five minutes old, is never copied into a session's
+  reading. When no persistent Codex control socket is running, the collector falls back to
+  `codex app-server --listen stdio://` without making a model call.
 - **Split weekly vs. 5-hour watermarks**: Optional thresholds in `quota/config.json`
   (`reserve_percent`, `warning_percent`, `critical_percent`, `manage_claude`,
   `primary_teams`) separate multi-day weekly budgets from short 5-hour burst limits.

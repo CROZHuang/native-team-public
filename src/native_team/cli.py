@@ -112,7 +112,7 @@ def _print_claude_windows(windows):
         reset = window.get("resets_at")
         suffix = (
             time.strftime(" · 重置 %m-%d %H:%M %Z", time.localtime(reset))
-            if reset is not None
+            if reset is not None and reset > 0
             else ""
         )
         origin = window.get("shared_from") or window.get("source_alias")

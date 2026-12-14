@@ -514,6 +514,9 @@ class ClaudeModelHistoryTests(unittest.TestCase):
         set_enabled(self.state, True)
         self.session = str(uuid.uuid4())
         self.actor = self.store.join("claude", "claude-rules", self.home, self.session)["id"]
+        # One reset for every callback: a clock tick between two callbacks must not read
+        # as a changed window.
+        self.resets = int(time.time()) + 86400
 
     def callback(self, model, at, collector, *, session=None, used=20):
         payload = {
@@ -521,8 +524,8 @@ class ClaudeModelHistoryTests(unittest.TestCase):
             "model": {"id": model},
             # The same quota on every callback: only the model changes.
             "rate_limits": {
-                "five_hour": {"used_percentage": used, "resets_at": int(time.time()) + 86400},
-                "seven_day": {"used_percentage": 50, "resets_at": int(time.time()) + 86400},
+                "five_hour": {"used_percentage": used, "resets_at": self.resets},
+                "seven_day": {"used_percentage": 50, "resets_at": self.resets},
             },
         }
         capture_claude(payload, self.state, now=at)

@@ -245,13 +245,13 @@ def project_windows(provider, model, windows, now):
                 "amount": window.get("amount")
                 if finite(window.get("amount"))
                 else None,
-                "resets_at": reset if finite(reset) else None,
+                "resets_at": reset if finite(reset) and reset > 0 else None,
                 "observed_at": observed if finite(observed) else None,
                 "disabled": window.get("disabled") is True,
                 "applies": applicable(window, provider, model),
                 "stale": not finite(observed)
                 or not 0 <= now - observed < FRESH_SECONDS
-                or (finite(reset) and reset <= now),
+                or (finite(reset) and reset > 0 and reset <= now),
             }
         )
     return result

@@ -8,7 +8,15 @@ import sqlite3
 import stat
 import time
 
-from .quota_capture import atomic_json, finite, pseudonym, read_json, text, timestamp
+from .quota_capture import (
+    atomic_json,
+    finite,
+    merge_windows,
+    pseudonym,
+    read_json,
+    text,
+    timestamp,
+)
 from .store import LedgerTooNew, check_ledger_version, conversation_uuid
 
 
@@ -133,6 +141,106 @@ def capture(payload, state, *, now=None):
             for k in WINDOWS
             if isinstance(history, dict) and isinstance(history.get(k), dict)
         }
+        if standalone:
+            prior_meta = (
+                old.get("metadata") if isinstance(old.get("metadata"), dict) else {}
+            )
+            prior_windows = (
+                prior_meta.get("windows")
+                if isinstance(prior_meta.get("windows"), list)
+                else []
+            )
+            prior_holders = (
+                old.get("holders") if isinstance(old.get("holders"), dict) else None
+            )
+            if prior_holders is None:
+                prior_session = old.get("session_key")
+                prior_holders = (
+                    {
+                        w["bucket"]: prior_session
+                        for w in prior_windows
+                        if isinstance(w, dict) and w.get("bucket") in WINDOWS
+                    }
+                    if isinstance(prior_session, str) and prior_session
+                    else {}
+                )
+            incoming = []
+            for window in status_windows(payload):
+                bucket, remaining, reset = (
+                    window["bucket"],
+                    window["remaining"],
+                    window["resets_at"],
+                )
+                if remaining is not None or reset is not None:
+                    prior = last.get(bucket, {})
+                    same_val = (remaining, reset) == (
+                        prior.get("remaining"),
+                        prior.get("resets_at"),
+                    )
+                    previous_time = prior.get("observed_at")
+                    window["observed_at"] = (
+                        previous_time
+                        if same_val
+                        and prior_holders.get(bucket) == digest
+                        and finite(previous_time)
+                        and 0 <= previous_time <= stamp
+                        else stamp
+                    )
+                incoming.append(window)
+            windows, holders, quota_changed = merge_windows(
+                incoming,
+                prior_windows,
+                incoming_at=stamp,
+                held_at=old.get("observed_at"),
+                incoming_session=digest,
+                held_holders=prior_holders,
+                allow_same_session_rise=True,
+                now=stamp,
+                bucket_order=WINDOWS,
+                keep_empty_buckets=True,
+            )
+            last = {
+                w["bucket"]: w
+                for w in windows
+                if w.get("remaining") is not None or w.get("resets_at") is not None
+            }
+            meta = {
+                "provider": "claude",
+                "source": SOURCE,
+                "account_key": None,
+                "windows": windows,
+            }
+            if (
+                not quota_changed
+                and old.get("metadata") == meta
+                and old.get("holders") == holders
+                and (
+                    (
+                        old.get("model") == model_id
+                        and stamp - old.get("received_at", 0) < 15
+                    )
+                    or old.get("session_key") != digest
+                )
+            ):
+                return
+            observed = max(
+                (w["observed_at"] for w in windows if "observed_at" in w),
+                default=old.get("observed_at", stamp),
+            )
+            atomic_json(
+                path,
+                {
+                    "member_id": member_id,
+                    "session_key": digest,
+                    "model": model_id,
+                    "holders": holders,
+                    "metadata": meta,
+                    "last_windows": last,
+                    "observed_at": observed,
+                    "received_at": stamp,
+                },
+            )
+            return
         windows = []
         for window in status_windows(payload):
             bucket, remaining, reset = (

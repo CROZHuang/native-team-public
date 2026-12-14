@@ -90,6 +90,7 @@ def read_availability(db, actor, *, now=None):
             or stamp >= observation["expires_at"]
             or (
                 observation["resets_at"] is not None
+                and observation["resets_at"] > 0
                 and stamp >= observation["resets_at"]
             )
         )

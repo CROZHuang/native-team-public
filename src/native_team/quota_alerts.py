@@ -19,7 +19,15 @@ from .claude_quota import (
     read_private_metadata,
     read_standalone_observation,
 )
-from .quota_capture import atomic_json, finite, pseudonym, read_json, text
+from .quota_capture import (
+    STANDALONE_AGY_MAX_BYTES,
+    atomic_json,
+    finite,
+    pseudonym,
+    read_json,
+    text,
+    window_ended,
+)
 from .quota_store import applicable, native_member_view, parse_shared_claude
 from .schema import available, has_native_quota
 from .store import conversation_uuid
@@ -422,7 +430,7 @@ def agy_pre_invocation_hook(payload, state, *, now=None):
         if windows is None:
             standalone_path = state / "quota/standalone-agy.json"
             if standalone_path.is_file():
-                raw = read_private_metadata(standalone_path, 65536)
+                raw = read_private_metadata(standalone_path, STANDALONE_AGY_MAX_BYTES)
                 accounts = raw.get("accounts") if isinstance(raw, dict) else {}
                 chosen = None
                 if isinstance(accounts, dict):
@@ -439,15 +447,27 @@ def agy_pre_invocation_hook(payload, state, *, now=None):
                     meta = chosen.get("metadata") or {}
                     model = model_hint if model_hint and model_hint != "auto" else (meta.get("model") or "gemini")
                     observed_at = chosen.get("observed_at")
-                    windows = [
-                        {
-                            **w,
-                            "applies": applicable(w, "agy", model),
-                            "stale": not finite(observed_at) or stamp - observed_at >= 900,
-                        }
-                        for w in meta.get("windows", [])
-                        if isinstance(w, dict)
-                    ]
+                    windows = []
+                    for w in meta.get("windows", []):
+                        if not isinstance(w, dict):
+                            continue
+                        w_obs = (
+                            w.get("observed_at")
+                            if finite(w.get("observed_at"))
+                            else observed_at
+                        )
+                        windows.append(
+                            {
+                                **w,
+                                "applies": applicable(w, "agy", model),
+                                "stale": (
+                                    not finite(w_obs)
+                                    or stamp < w_obs
+                                    or stamp - w_obs >= 900
+                                    or window_ended(w, stamp)
+                                ),
+                            }
+                        )
         if not windows:
             return {}
         alert, clear_buckets = select_alert_candidate(

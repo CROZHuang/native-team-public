@@ -34,6 +34,8 @@ PORTABLE_TESTS = (
     "test_model_history",
     "test_windows_parity",
     "test_resume",
+    "test_restart_replay",
+    "test_per_window_quota",
 )
 
 

@@ -18,7 +18,18 @@ from .claude_quota import (
     read_private_metadata,
 )
 from .peers import PeerStore
-from .quota_capture import finite, read_json
+from .quota_capture import (
+    finite,
+    pick_best_window,
+    read_json,
+    window_ended,
+    window_exhausted,
+    window_fresh_age,
+    window_has_percent,
+    window_has_reset,
+    window_unexpired_restrictive,
+    window_valid_time,
+)
 from .schema import has_model_history, has_native_quota, has_quota_holds
 from .store import CLAUDE_ALIASES, TeamError, new_id
 
@@ -83,7 +94,7 @@ def source_view(row, *, now):
                     "observed_at" in window
                     and not 0 <= now - window["observed_at"] < FRESH_SECONDS
                 )
-                or (window.get("resets_at") is not None and now >= window["resets_at"]),
+                or window_ended(window, now),
             }
             for window in payload["windows"]
         ],
@@ -183,7 +194,7 @@ def _fill_from_account(view, peers, now):
     Quota is per account, not per session: an idle session's own statusline stops
     refreshing while another session on the same account keeps reporting.
     """
-    best = {}
+    candidates_by_bucket = {}
     for peer in peers:
         try:
             other = source_view(peer, now=now)
@@ -197,8 +208,19 @@ def _fill_from_account(view, peers, now):
             ):
                 continue
             observed = window.get("observed_at", other["observed_at"])
-            if window["bucket"] not in best or observed > best[window["bucket"]][0]:
-                best[window["bucket"]] = (observed, window, peer["alias"])
+            candidates_by_bucket.setdefault(window["bucket"], []).append(
+                {
+                    "window": window,
+                    "w_at": observed,
+                    "source_id": peer["source_id"],
+                    "alias": peer["alias"],
+                }
+            )
+    best = {}
+    for bucket, cands in candidates_by_bucket.items():
+        winner = pick_best_window(cands, now=now, tolerance=WINDOW_MATCH_SECONDS)
+        if winner is not None:
+            best[bucket] = (winner["w_at"], winner["window"], winner["alias"])
     filled = False
     for index, window in enumerate(view["windows"]):
         found = best.get(window["bucket"]) if window["stale"] else None
@@ -215,8 +237,8 @@ def _fill_from_account(view, peers, now):
         view["windows"][index] = borrowed
         filled = True
     if filled:
-        applicable = [w for w in view["windows"] if w.get("applies", True)]
-        view["stale"] = bool(applicable) and all(w["stale"] for w in applicable)
+        applicable_windows = [w for w in view["windows"] if w.get("applies", True)]
+        view["stale"] = bool(applicable_windows) and all(w["stale"] for w in applicable_windows)
         view["shared_account"] = True
 
 
@@ -302,57 +324,95 @@ def retained_posture(row, prior, related, stamp):
         if applicable(w, row["provider"], row["model"]) and w.get("remaining") is not None
     ]
     return bool(known) and all(
-        w.get("resets_at") is not None and w["resets_at"] > stamp for w in known
+        window_has_reset(w) and w["resets_at"] > stamp for w in known
     )
 
 
-def expired_release_evidence(row, sources, related, stamp):
+def expired_release_evidence(row, sources, related, stamp, *, since=None):
     """Whether fresh native evidence ends a pause whose own end has passed, per window.
 
-    Every applicable window follows its newest fresh reading across the member and its
-    verified account, as the workbench shows it: a newer reading of one window says nothing
-    about another, so a fresh block stays until that window is read again. At equal times
-    the more restrictive reading wins, whatever order the reports arrived in. Codex needs
-    every newest report to allow ordinary use; other providers need a reported remainder.
-    The deciding readings must include one taken after the end (related).
+    Every applicable window follows its deterministic generation-anchored winner across
+    fresh account sources (preserving equal-or-newer fresh undated zero vetoes). The
+    member's own unexpired 0%/blocked window also vetoes release unless superseded by a
+    strictly newer fresh positive reading in the same or later active generation. Codex
+    needs every newest report to allow ordinary use; other providers need a reported
+    positive remainder observed at or after the hold boundary (`since`).
     Returns (newest source, its metadata, the current windows) or None.
     """
     if not related:
         return None
-    latest = {}
+    by_bucket = {}
     for source in sources:
         name = json.loads(source["snapshot"]).get("source")
         for w in source_view(source, now=stamp)["windows"]:
-            if not applicable(w, row["provider"], row["model"]) or w["stale"]:
+            if (
+                not applicable(w, row["provider"], row["model"])
+                or w["stale"]
+                or not (window_has_percent(w) or w.get("blocked") is True)
+            ):
                 continue
-            # Each window keeps the time and source of the reading it came from.
-            w = {**w, "observed_at": w.get("observed_at", source["observed_at"]), "source": name}
-            held = latest.get(w["bucket"])
-            if not held or source["observed_at"] > held[0]:
-                latest[w["bucket"]] = (source["observed_at"], w)
-            elif source["observed_at"] == held[0]:
-                # Equal times: every veto counts (a block is not a percentage), then the
-                # lower remainder; the order the reports arrived in never matters.
-                merged = {**held[1], "blocked": bool(held[1].get("blocked") or w.get("blocked"))}
-                known = [
-                    x["remaining"] for x in (held[1], w) if x.get("remaining") is not None
-                ]
-                if known:
-                    merged["remaining"] = min(known)
-                latest[w["bucket"]] = (held[0], merged)
-    windows = [w for _, w in latest.values()]
-    if any(w.get("blocked") or w.get("remaining") == 0 for w in windows):
+            w_at = w.get("observed_at", source["observed_at"])
+            if not window_valid_time(w_at, stamp):
+                continue
+            entry = {**w, "observed_at": w_at, "source": name}
+            by_bucket.setdefault(w["bucket"], []).append(
+                {
+                    "window": entry,
+                    "w_at": w_at,
+                    "source_id": source["source_id"],
+                    "source": source,
+                }
+            )
+    winners = {}
+    for bucket, cands in by_bucket.items():
+        best = pick_best_window(cands, now=stamp, tolerance=WINDOW_MATCH_SECONDS)
+        if best is not None:
+            winners[bucket] = best
+    # Explicit own-row unexpired veto check: an aged-but-unexpired 0%/blocked window on
+    # this member's own row still vetoes release unless the same bucket has a strictly
+    # newer fresh positive percentage in the same or later active generation.
+    if row["association"] == "verified":
+        own_view = source_view(row, now=stamp)
+        for w in QuotaStore._own_restrictive_windows(row, own_view, stamp):
+            if not window_exhausted(w):
+                continue
+            w_at = w.get("observed_at", row["observed_at"])
+            winner = winners.get(w["bucket"])
+            if winner is None:
+                return None
+            win_w = winner["window"]
+            if (
+                window_exhausted(win_w)
+                or not (window_has_percent(win_w) and win_w["remaining"] > 0)
+                or winner["w_at"] <= w_at
+                or not window_fresh_age(winner["w_at"], stamp)
+            ):
+                return None
+            if window_has_reset(w):
+                if (
+                    not window_has_reset(win_w)
+                    or win_w["resets_at"] < w["resets_at"] - WINDOW_MATCH_SECONDS
+                ):
+                    return None
+    windows = [best["window"] for best in winners.values()]
+    if any(window_exhausted(w) for w in windows):
         return None
     newest_at = max(r["observed_at"] for r in sources)
-    newest = [r for r in sources if r["observed_at"] == newest_at]
+    newest = sorted(
+        (r for r in sources if r["observed_at"] == newest_at),
+        key=lambda r: str(r["source_id"]),
+    )
     metas = [json.loads(r["snapshot"]) for r in newest]
     if row["provider"] == "codex":
         if any(meta.get("ordinary_allowed") is not True for meta in metas):
             return None
     else:
-        after = min(r["observed_at"] for r in related)
+        after = since if finite(since) else min(r["observed_at"] for r in related)
         if not any(
-            w.get("remaining") is not None and at >= after for at, w in latest.values()
+            window_has_percent(best["window"])
+            and best["window"]["remaining"] > 0
+            and best["w_at"] >= after
+            for best in winners.values()
         ):
             return None
     return newest[0], metas[0], windows
@@ -383,7 +443,8 @@ def hold_window(db, member_id, availability):
         resets = observation.get("resets_at")
         if (
             observation.get("bucket")
-            and resets is not None
+            and finite(resets)
+            and resets > 0
             and abs(resets - reset) <= WINDOW_MATCH_SECONDS
         ):
             return observation["bucket"]
@@ -592,11 +653,14 @@ def _validate_snapshot(snapshot, now):
             "model",
             "duration_minutes",
             "blocked",
+            "observed_at",
         }
-        if snapshot["provider"] == "claude":
-            allowed_fields.add("observed_at")
         if set(window) - allowed_fields:
             raise TeamError("Native quota window contains unsupported fields")
+        if "observed_at" in window and not (
+            finite(window["observed_at"]) and 0 <= window["observed_at"] <= now + 2
+        ):
+            raise TeamError("Invalid native window observation time")
         remaining = window.get("remaining")
         if remaining is not None and not (finite(remaining) and 0 <= remaining <= 100):
             raise TeamError("Invalid native remaining percentage")
@@ -712,10 +776,11 @@ def record_model_reading(db, member_id, provider, session_key, model, at, stamp)
         latest["session_key"],
     ) == (provider, session_key)
     if same_conversation and latest["model"] == model:
-        db.execute(
-            "UPDATE native_model_spans SET last_at=?,updated=? WHERE id=?",
-            (at, stamp, latest["id"]),
-        )
+        if at > latest["last_at"]:  # a reading already known (a replay) writes nothing
+            db.execute(
+                "UPDATE native_model_spans SET last_at=?,updated=? WHERE id=?",
+                (at, stamp, latest["id"]),
+            )
         return False
     db.execute(
         """INSERT INTO native_model_spans
@@ -913,12 +978,26 @@ class QuotaStore:
                     not w["stale"]
                     or (
                         w.get("remaining") is not None
-                        and w.get("resets_at") is not None
+                        and window_has_reset(w)
                         and w["resets_at"] > stamp
                     )
                 )
             ]
         return [w for w in view["windows"] if w["applies"] and not w["stale"]]
+
+    @staticmethod
+    def _own_restrictive_windows(row, view, stamp):
+        """Own verified row's applicable unexpired restrictive windows (never for siblings)."""
+        if row["association"] != "verified":
+            return []
+        result = []
+        for w in view["windows"]:
+            if not w["applies"]:
+                continue
+            w_at = w.get("observed_at", row["observed_at"])
+            if window_unexpired_restrictive(w, w_at, stamp):
+                result.append(w)
+        return result
 
     def reconcile(self, *, now=None, threshold=10, include_claude=False, critical=None):
         stamp = time.time() if now is None else now
@@ -949,6 +1028,7 @@ class QuotaStore:
                 ).fetchone()
                 view = source_view(row, now=stamp)
                 selected = self._effective_windows(row, view, stamp)
+                own_restrictive = self._own_restrictive_windows(row, view, stamp)
                 fresh = row["association"] == "verified" and (
                     not view["stale"]
                     or (
@@ -957,123 +1037,234 @@ class QuotaStore:
                         and bool(selected)
                     )
                 )
-                known = [w for w in selected if w.get("remaining") is not None]
-                blocked = fresh and (
-                    (
-                        meta.get("ordinary_allowed") is False
-                        and row["provider"] == "codex"
-                    )
-                    or any(w.get("blocked") for w in selected)
-                    or (
-                        row["provider"] in {"agy", "claude"}
-                        and any(w["remaining"] == 0 for w in known)
-                    )
-                )
-                positive = (
-                    fresh and bool(known) and all(w["remaining"] > 0 for w in known)
-                )
-                if row["provider"] == "codex":
-                    positive = (
-                        fresh and meta.get("ordinary_allowed") is True and not blocked
-                    )
                 evidence_row, evidence_meta, evidence_view = row, meta, view
-                # One shared account's exhaustion affects its matching model bucket,
-                # even if another native window cannot produce its own final report.
                 related = self._related_sources(db, row, rows)
-                # The newest fresh reading of each window wins (as the workbench shows it):
-                # an older low value of a window that has since been read again is superseded.
-                newest = {}
+                by_bucket = {}
+                fresh_related = []
                 for r in related:
+                    is_own = r["member_id"] == row["member_id"]
                     r_fresh = (
-                        0 <= stamp - r["observed_at"] < FRESH_SECONDS
-                        or (
-                            r["provider"] == "claude"
-                            and 0 <= stamp - r["received_at"] < FRESH_SECONDS
+                        fresh
+                        if is_own
+                        else (
+                            0 <= stamp - r["observed_at"] < FRESH_SECONDS
+                            or (
+                                r["provider"] == "claude"
+                                and 0 <= stamp - r["received_at"] < FRESH_SECONDS
+                            )
                         )
                     )
                     if not r_fresh:
                         continue
-                    r_view = source_view(r, now=stamp)
-                    for w in self._effective_windows(r, r_view, stamp):
-                        if applicable(w, row["provider"], row["model"]):
-                            w_time = w.get("observed_at", r["observed_at"])
-                            newest[w["bucket"]] = max(
-                                newest.get(w["bucket"], w_time), w_time
-                            )
-                for candidate in sorted(
-                    related, key=lambda r: r["observed_at"], reverse=True
-                ):
-                    c_fresh = (
-                        0 <= stamp - candidate["observed_at"] < FRESH_SECONDS
-                        or (
-                            candidate["provider"] == "claude"
-                            and 0 <= stamp - candidate["received_at"] < FRESH_SECONDS
-                        )
+                    r_meta = meta if is_own else json.loads(r["snapshot"])
+                    r_view = view if is_own else source_view(r, now=stamp)
+                    fresh_related.append((r, r_meta, r_view))
+                    eff = (
+                        selected
+                        if is_own
+                        else [
+                            w
+                            for w in self._effective_windows(r, r_view, stamp)
+                            if applicable(w, row["provider"], row["model"])
+                        ]
                     )
-                    if not c_fresh:
-                        continue
-                    candidate_meta = json.loads(candidate["snapshot"])
-                    candidate_view = source_view(candidate, now=stamp)
-                    affected = [
-                        w
-                        for w in self._effective_windows(candidate, candidate_view, stamp)
-                        if applicable(w, row["provider"], row["model"])
-                    ]
-                    zeros = [
-                        w
-                        for w in affected
-                        if w.get("remaining") == 0 or w.get("blocked")
-                    ]
-                    if (row["provider"] in {"agy", "claude"} and zeros) or (
-                        row["provider"] == "codex"
-                        and (
-                            candidate_meta.get("ordinary_allowed") is False
-                            or any(w.get("blocked") for w in affected)
+                    seen_buckets = set()
+                    for w in eff:
+                        seen_buckets.add(w["bucket"])
+                        w_at = w.get("observed_at", r["observed_at"])
+                        by_bucket.setdefault(w["bucket"], []).append(
+                            {
+                                "window": w,
+                                "w_at": w_at,
+                                "source_id": r["source_id"],
+                                "row": r,
+                                "meta": r_meta,
+                                "view": r_view,
+                                "is_own": is_own,
+                            }
                         )
-                    ):
+                    # Only the member's own verified row contributes aged-but-unexpired
+                    # restrictive windows; sibling scans stay strictly fresh-only (Stage C deferred).
+                    if is_own:
+                        for w in own_restrictive:
+                            if w["bucket"] in seen_buckets:
+                                continue
+                            w_at = w.get("observed_at", r["observed_at"])
+                            by_bucket.setdefault(w["bucket"], []).append(
+                                {
+                                    "window": w,
+                                    "w_at": w_at,
+                                    "source_id": r["source_id"],
+                                    "row": r,
+                                    "meta": r_meta,
+                                    "view": r_view,
+                                    "is_own": True,
+                                }
+                            )
+                winners = {}
+                for bucket, cands in by_bucket.items():
+                    best = pick_best_window(
+                        cands, now=stamp, tolerance=WINDOW_MATCH_SECONDS
+                    )
+                    if best is not None:
+                        winners[bucket] = best
+
+                blocked = False
+                positive = False
+                known = [
+                    c["window"]
+                    for c in winners.values()
+                    if window_has_percent(c["window"]) or c["window"].get("blocked") is True
+                ]
+                blocking_objs = []
+
+                # Codex permission refusal on any fresh related reading blocks immediately.
+                if row["provider"] == "codex":
+                    refusals = [
+                        (r, r_meta, r_view)
+                        for r, r_meta, r_view in fresh_related
+                        if r_meta.get("ordinary_allowed") is False
+                    ]
+                    if refusals:
+                        refusals.sort(
+                            key=lambda item: (
+                                item[0]["observed_at"],
+                                1 if item[0]["member_id"] == row["member_id"] else 0,
+                                str(item[0]["source_id"]),
+                            ),
+                            reverse=True,
+                        )
                         blocked, positive = True, False
-                        evidence_row, evidence_meta, evidence_view = (
-                            candidate,
-                            candidate_meta,
-                            candidate_view,
+                        evidence_row, evidence_meta, evidence_view = refusals[0]
+                        blocking_objs = [
+                            c
+                            for c in winners.values()
+                            if c["window"].get("blocked") is True
+                        ]
+
+                # Window-level exhaustion across per-bucket winners (plus own unexpired
+                # exhaustion when not superseded by a later active reset generation).
+                if not blocked:
+                    blocking_cands = [
+                        c
+                        for c in winners.values()
+                        if (
+                            row["provider"] in {"agy", "claude"}
+                            and window_exhausted(c["window"])
                         )
-                        known = affected
-                        break
-                    candidate_known = [
-                        w for w in affected if w.get("remaining") is not None
+                        or (
+                            row["provider"] == "codex"
+                            and c["window"].get("blocked") is True
+                        )
                     ]
-                    candidate_positive = (
-                        candidate_meta.get("ordinary_allowed") is True
-                        if row["provider"] == "codex"
-                        else bool(candidate_known)
-                        and all(w["remaining"] > 0 for w in candidate_known)
-                    )
-                    current = [
-                        w
-                        for w in candidate_known
-                        if newest.get(w["bucket"]) == w.get("observed_at", candidate["observed_at"])
-                    ]
-                    if (
-                        not blocked
-                        and candidate_positive
-                        and current
-                        and min(w["remaining"] for w in current) <= threshold
-                    ):
-                        if not known or min(w["remaining"] for w in current) < min(
-                            w["remaining"]
-                            for w in known
-                            if w.get("remaining") is not None
-                        ):
-                            positive = True
-                            evidence_row, evidence_meta, evidence_view = (
-                                candidate,
-                                candidate_meta,
-                                candidate_view,
+                    if fresh:
+                        blocking_buckets = {c["window"]["bucket"] for c in blocking_cands}
+                        for w in own_restrictive:
+                            if w["bucket"] in blocking_buckets:
+                                continue
+                            is_own_blk = (
+                                row["provider"] in {"agy", "claude"}
+                                and window_exhausted(w)
+                            ) or (
+                                row["provider"] == "codex"
+                                and w.get("blocked") is True
                             )
-                            known = current
+                            if not is_own_blk:
+                                continue
+                            win = winners.get(w["bucket"])
+                            superseded_gen = (
+                                win is not None
+                                and not window_exhausted(win["window"])
+                                and window_has_percent(win["window"])
+                                and win["window"]["remaining"] > 0
+                                and window_has_reset(w)
+                                and window_has_reset(win["window"])
+                                and win["window"]["resets_at"]
+                                > w["resets_at"] + WINDOW_MATCH_SECONDS
+                            )
+                            if not superseded_gen:
+                                blocking_cands.append(
+                                    {
+                                        "window": w,
+                                        "w_at": w.get("observed_at", row["observed_at"]),
+                                        "source_id": row["source_id"],
+                                        "row": row,
+                                        "meta": meta,
+                                        "view": view,
+                                        "is_own": True,
+                                    }
+                                )
+                    if blocking_cands:
+                        driver_cand = max(
+                            blocking_cands,
+                            key=lambda c: (
+                                c["w_at"],
+                                1 if c["is_own"] else 0,
+                                1 if c["window"].get("blocked") is True else 0,
+                                str(c["source_id"]),
+                            ),
+                        )
+                        blocked, positive = True, False
+                        evidence_row = driver_cand["row"]
+                        evidence_meta = driver_cand["meta"]
+                        evidence_view = driver_cand["view"]
+                        blocking_objs = blocking_cands
+                        merged_known = {c["window"]["bucket"]: c["window"] for c in winners.values()}
+                        for c in blocking_cands:
+                            merged_known[c["window"]["bucket"]] = c["window"]
+                        known = list(merged_known.values())
+
+                if not blocked:
+                    low_winners = [
+                        c
+                        for c in winners.values()
+                        if window_has_percent(c["window"])
+                        and c["window"]["remaining"] <= threshold
+                        and (
+                            row["provider"] != "codex"
+                            or c["meta"].get("ordinary_allowed") is True
+                        )
+                    ]
+                    if low_winners:
+                        low_driver = min(
+                            low_winners,
+                            key=lambda c: (
+                                c["window"]["remaining"],
+                                -c["w_at"],
+                                0 if c["is_own"] else 1,
+                                str(c["source_id"]),
+                            ),
+                        )
+                        positive = True
+                        evidence_row = low_driver["row"]
+                        evidence_meta = low_driver["meta"]
+                        evidence_view = low_driver["view"]
+                        known = [
+                            c["window"]
+                            for c in winners.values()
+                            if window_has_percent(c["window"])
+                        ]
+                    elif fresh:
+                        own_fresh_known = [
+                            w for w in selected if window_has_percent(w)
+                        ]
+                        if row["provider"] == "codex":
+                            positive = meta.get("ordinary_allowed") is True
+                        else:
+                            positive = bool(own_fresh_known) and all(
+                                w["remaining"] > 0 for w in own_fresh_known
+                            )
+                        known = [
+                            c["window"]
+                            for c in winners.values()
+                            if window_has_percent(c["window"])
+                        ] or own_fresh_known
+                        evidence_row, evidence_meta, evidence_view = row, meta, view
+
                 if prior and prior["posture"] == "cooldown" and not blocked:
                     # A cached positive value from another window cannot clear a zero.
-                    # Recovery must come from the native source that established it.
+                    # Recovery must come from the native source that established it, with
+                    # fresh post-cooldown evidence on each still-applicable blocking bucket.
                     driver = next(
                         (
                             r
@@ -1082,51 +1273,91 @@ class QuotaStore:
                         ),
                         None,
                     )
-                    if (
+                    driver_fresh = bool(
                         driver
                         and driver["observed_at"] > prior["evidence_at"]
                         and driver["observed_at"] <= stamp
-                        and stamp - driver["observed_at"] < FRESH_SECONDS
-                    ):
+                        and (
+                            stamp - driver["observed_at"] < FRESH_SECONDS
+                            or (
+                                driver["provider"] == "claude"
+                                and 0 <= stamp - driver["received_at"] < FRESH_SECONDS
+                            )
+                        )
+                    )
+                    if driver_fresh:
                         dmeta = json.loads(driver["snapshot"])
                         dview = source_view(driver, now=stamp)
                         dknown = [
                             w
                             for w in self._effective_windows(driver, dview, stamp)
                             if applicable(w, row["provider"], row["model"])
-                            and w.get("remaining") is not None
+                            and window_has_percent(w)
                         ]
+                        dknown_by_bucket = {w["bucket"]: w for w in dknown}
                         positive = (
                             dmeta.get("ordinary_allowed") is True
+                            and not any(
+                                w.get("blocked") is True
+                                for w in self._effective_windows(driver, dview, stamp)
+                                if applicable(w, row["provider"], row["model"])
+                            )
                             if row["provider"] == "codex"
                             else bool(dknown)
                             and all(w["remaining"] > 0 for w in dknown)
                         )
-                        if row["provider"] in {"agy", "claude"}:
-                            positive = positive and set(
-                                current_blocking(
-                                    json.loads(prior["blocking_windows"]),
-                                    row["provider"],
-                                    row["model"],
-                                )
-                            ) <= {w["bucket"] for w in dknown}
+                        if positive and row["provider"] in {"agy", "claude"}:
+                            needed = current_blocking(
+                                json.loads(prior["blocking_windows"]),
+                                row["provider"],
+                                row["model"],
+                            )
+                            for bucket in needed:
+                                dw = dknown_by_bucket.get(bucket)
+                                if dw is None:
+                                    positive = False
+                                    break
+                                dw_at = dw.get("observed_at", driver["observed_at"])
+                                if not (
+                                    dw_at > prior["evidence_at"]
+                                    and window_fresh_age(dw_at, stamp)
+                                    and dw["remaining"] > 0
+                                ):
+                                    positive = False
+                                    break
+                        if positive and driver["member_id"] == row["member_id"]:
+                            if any(
+                                window_exhausted(w)
+                                for w in self._own_restrictive_windows(driver, dview, stamp)
+                            ):
+                                positive = False
                         if positive:
                             evidence_row, evidence_meta, evidence_view = (
                                 driver,
                                 dmeta,
                                 dview,
                             )
-                            known = dknown
+                            # Keep own unexpired low windows (e.g. weekly=5%) alongside
+                            # recovered buckets so a 5h reset lands in conserve, not normal.
+                            recovered_known = {w["bucket"]: w for w in dknown}
+                            if fresh:
+                                for w in own_restrictive:
+                                    if (
+                                        w["bucket"] not in recovered_known
+                                        and window_has_percent(w)
+                                    ):
+                                        recovered_known[w["bucket"]] = w
+                            known = list(recovered_known.values())
                     else:
                         positive = False
                 resets = [
                     w.get("resets_at")
                     for w in known
-                    if w.get("remaining") == 0 or w.get("blocked")
+                    if window_exhausted(w)
                 ]
                 reset = (
                     max(resets)
-                    if resets and all(r is not None for r in resets)
+                    if resets and all(finite(r) and r > 0 for r in resets)
                     else None
                 )
                 if blocked:
@@ -1165,18 +1396,22 @@ class QuotaStore:
                         "unknown",
                         "额度数据未关联、缺失或已过期；未据此判断为零。",
                     )
-                evidence = (
-                    evidence_row["observed_at"]
-                    if blocked or positive
-                    else prior["evidence_at"]
-                    if prior
-                    else row["observed_at"]
-                )
+                if blocked:
+                    evidence = max(
+                        (c["w_at"] for c in blocking_objs),
+                        default=evidence_row["observed_at"],
+                    )
+                elif positive:
+                    evidence = evidence_row["observed_at"]
+                elif prior:
+                    evidence = prior["evidence_at"]
+                else:
+                    evidence = row["observed_at"]
                 blocking_windows = (
                     sorted(
                         w["bucket"]
                         for w in known
-                        if w.get("remaining") == 0 or w.get("blocked")
+                        if window_exhausted(w)
                     )
                     if blocked
                     else json.loads(prior["blocking_windows"])
@@ -1189,7 +1424,7 @@ class QuotaStore:
                     refreshed = {
                         w["bucket"]
                         for w in known
-                        if w.get("remaining") is not None and w["remaining"] > 0
+                        if window_has_percent(w) and w["remaining"] > 0
                     }
                     blocking_windows = sorted(
                         set(blocking_windows)
@@ -1210,7 +1445,15 @@ class QuotaStore:
                     prior["resets_at"],
                     prior["evidence_at"],
                     prior["blocking_source"],
-                ) != (posture, reason, reset, evidence, source_key)
+                    prior["blocking_windows"],
+                ) != (
+                    posture,
+                    reason,
+                    reset,
+                    evidence,
+                    source_key,
+                    json.dumps(blocking_windows),
+                )
                 if not changed:
                     continue
                 revision = prior["revision"] + 1 if prior else 1
@@ -1242,19 +1485,19 @@ class QuotaStore:
                             "source": evidence_meta["source"],
                             "scope": "window",
                             "bucket": w["bucket"],
-                            "observed_at": evidence_row["observed_at"],
-                            "expires_at": evidence_row["observed_at"] + FRESH_SECONDS,
+                            "observed_at": w_seen,
+                            "expires_at": w_seen + FRESH_SECONDS,
                             "remaining": w.get("remaining"),
                             "unit": "percent"
                             if w.get("remaining") is not None
                             else None,
                             "resets_at": w.get("resets_at")
-                            if w.get("resets_at")
-                            and w["resets_at"] > evidence_row["observed_at"]
+                            if window_has_reset(w) and w["resets_at"] > w_seen
                             else None,
                         }
                         for w in evidence_view["windows"]
                         if applicable(w, row["provider"], row["model"])
+                        for w_seen in [w.get("observed_at", evidence_row["observed_at"])]
                     ][:8]
                     observations = validate_observations(
                         observations, max(stamp, evidence_row["observed_at"])
@@ -1478,7 +1721,7 @@ class QuotaStore:
                         }
                         for bucket in blocking
                     )
-                freshest = {}
+                freshest_cands = {}
                 for source in self._fresh_account_sources(db, row, stamp):
                     view = source_view(source, now=stamp)
                     for w in self._effective_windows(source, view, stamp):
@@ -1487,8 +1730,20 @@ class QuotaStore:
                         ):
                             continue
                         at = w.get("observed_at", source["observed_at"])
-                        if w["bucket"] not in freshest or at > freshest[w["bucket"]][0]:
-                            freshest[w["bucket"]] = (at, w)
+                        freshest_cands.setdefault(w["bucket"], []).append(
+                            {
+                                "window": w,
+                                "w_at": at,
+                                "source_id": source["source_id"],
+                            }
+                        )
+                freshest = {}
+                for bucket, cands in freshest_cands.items():
+                    best = pick_best_window(
+                        cands, now=stamp, tolerance=WINDOW_MATCH_SECONDS
+                    )
+                    if best is not None:
+                        freshest[bucket] = (best["w_at"], best["window"])
                 reported = {}
                 for w_at, w in freshest.values():
                     reported[w["bucket"]] = w_at
@@ -1571,18 +1826,36 @@ class QuotaStore:
         )
         if not blocking:
             return prior["resets_at"]
-        latest_resets = {}
-        for candidate in sorted(related, key=lambda r: r["observed_at"]):
-            if candidate["observed_at"] < prior["evidence_at"] or candidate["observed_at"] > stamp:
-                continue
+        cands_by_bucket = {}
+        for candidate in related:
             for w in json.loads(candidate["snapshot"]).get("windows", []):
+                bucket = w.get("bucket")
+                w_at = w.get("observed_at", candidate["observed_at"])
                 if (
-                    w.get("bucket") in blocking
-                    and (w.get("remaining") == 0 or w.get("blocked"))
-                    and finite(w.get("resets_at"))
-                    and w["resets_at"] > 0
+                    bucket in blocking
+                    and window_exhausted(w)
+                    and window_has_reset(w)
+                    and finite(w_at)
+                    and prior["evidence_at"] <= w_at <= stamp
                 ):
-                    latest_resets[w["bucket"]] = w["resets_at"]
+                    cands_by_bucket.setdefault(bucket, []).append(
+                        {
+                            "window": w,
+                            "w_at": w_at,
+                            "source_id": candidate["source_id"],
+                        }
+                    )
+        latest_resets = {}
+        for bucket, cands in cands_by_bucket.items():
+            max_at = max(c["w_at"] for c in cands)
+            best = pick_best_window(
+                [c for c in cands if c["w_at"] == max_at],
+                now=stamp,
+                tolerance=WINDOW_MATCH_SECONDS,
+                allow_ended=True,
+            )
+            if best is not None:
+                latest_resets[bucket] = best["window"]["resets_at"]
         if len(latest_resets) == len(blocking):
             return max(latest_resets.values())
         return prior["resets_at"]
@@ -1622,25 +1895,36 @@ class QuotaStore:
             bucket = hold_window(db, row["member_id"], availability)
             if bucket is None:
                 continue
-            sources = [
-                r
-                for r in self._fresh_account_sources(db, row, stamp)
-                if r["observed_at"] > availability["updated"]
-            ]
-            if not sources:
+            bucket_cands = []
+            for source in self._fresh_account_sources(db, row, stamp):
+                meta = json.loads(source["snapshot"])
+                view = source_view(source, now=stamp)
+                for w in self._effective_windows(source, view, stamp):
+                    if w["bucket"] != bucket:
+                        continue
+                    w_at = w.get("observed_at", source["observed_at"])
+                    if w_at > availability["updated"]:
+                        bucket_cands.append(
+                            {
+                                "window": w,
+                                "w_at": w_at,
+                                "source_id": source["source_id"],
+                                "meta": meta,
+                            }
+                        )
+            if not bucket_cands:
                 continue
-            newest = max(sources, key=lambda r: r["observed_at"])
-            meta = json.loads(newest["snapshot"])
-            view = source_view(newest, now=stamp)
-            match = next(
-                (
-                    w
-                    for w in self._effective_windows(newest, view, stamp)
-                    if w["bucket"] == bucket
-                ),
-                None,
+            max_at = max(c["w_at"] for c in bucket_cands)
+            best_match = pick_best_window(
+                [c for c in bucket_cands if c["w_at"] == max_at],
+                now=stamp,
+                tolerance=WINDOW_MATCH_SECONDS,
             )
-            if match is None or not finite(match.get("resets_at")) or match["resets_at"] <= 0:
+            if best_match is None:
+                continue
+            match = best_match["window"]
+            meta = best_match["meta"]
+            if not window_has_reset(match):
                 continue
             still_constrained = (
                 bool(match.get("blocked"))
@@ -1727,7 +2011,9 @@ class QuotaStore:
                 and availability["updated"] < r["observed_at"]
             ]
             if expired:
-                evidence = expired_release_evidence(row, sources, related, stamp)
+                evidence = expired_release_evidence(
+                    row, sources, related, stamp, since=since
+                )
                 if evidence is None:
                     continue
                 candidate, meta, windows = evidence
@@ -1742,15 +2028,34 @@ class QuotaStore:
                 bucket = window.get("bucket", "额度")
                 related = []  # decided above
             evidence = None
-            for candidate in sorted(related, key=lambda r: r["observed_at"], reverse=True):
-                view = source_view(candidate, now=stamp)
-                windows = [
-                    w for w in view["windows"]
-                    if applicable(w, row["provider"], row["model"]) and not w["stale"]
-                ]
-                if any(w["bucket"] == bucket for w in windows):
-                    evidence = (candidate, json.loads(candidate["snapshot"]), windows)
-                    break  # decide on the freshest report of this window only
+            if not expired:
+                bucket_cands = []
+                for candidate in related:
+                    view = source_view(candidate, now=stamp)
+                    c_windows = [
+                        w
+                        for w in view["windows"]
+                        if applicable(w, row["provider"], row["model"]) and not w["stale"]
+                    ]
+                    for w in c_windows:
+                        if w["bucket"] == bucket:
+                            w_at = w.get("observed_at", candidate["observed_at"])
+                            if w_at > availability["updated"]:
+                                bucket_cands.append(
+                                    {
+                                        "window": w,
+                                        "w_at": w_at,
+                                        "source_id": candidate["source_id"],
+                                        "candidate": candidate,
+                                        "meta": json.loads(candidate["snapshot"]),
+                                        "windows": c_windows,
+                                    }
+                                )
+                chosen = pick_best_window(
+                    bucket_cands, now=stamp, tolerance=WINDOW_MATCH_SECONDS
+                )
+                if chosen is not None:
+                    evidence = (chosen["candidate"], chosen["meta"], chosen["windows"])
             if expired:
                 pass  # evidence, windows and bucket were decided per bucket above
             elif evidence is None:
@@ -1758,10 +2063,37 @@ class QuotaStore:
             else:
                 candidate, meta, windows = evidence
                 window = next(w for w in windows if w["bucket"] == bucket)
+                own_view = source_view(row, now=stamp)
+                own_veto = any(
+                    window_exhausted(w)
+                    and w["bucket"] != bucket
+                    and not any(
+                        cw["bucket"] == w["bucket"]
+                        and not window_exhausted(cw)
+                        and window_has_percent(cw)
+                        and cw["remaining"] > 0
+                        and cw.get("observed_at", candidate["observed_at"])
+                        > w.get("observed_at", row["observed_at"])
+                        and window_fresh_age(
+                            cw.get("observed_at", candidate["observed_at"]), stamp
+                        )
+                        and (
+                            not window_has_reset(w)
+                            or (
+                                window_has_reset(cw)
+                                and cw["resets_at"]
+                                >= w["resets_at"] - WINDOW_MATCH_SECONDS
+                            )
+                        )
+                        for cw in windows
+                    )
+                    for w in self._own_restrictive_windows(row, own_view, stamp)
+                )
                 if (
-                    window.get("resets_at") is None
+                    not window_has_reset(window)
                     or window["resets_at"] <= availability["resume_after"] + WINDOW_MATCH_SECONDS
-                    or any(w.get("blocked") or w.get("remaining") == 0 for w in windows)
+                    or own_veto
+                    or any(window_exhausted(w) for w in windows)
                     or (row["provider"] == "codex" and meta.get("ordinary_allowed") is not True)
                     or (row["provider"] != "codex" and not (window.get("remaining") or 0) > 0)
                 ):
@@ -1790,7 +2122,7 @@ class QuotaStore:
                         "remaining": w.get("remaining"),
                         "unit": "percent" if w.get("remaining") is not None else None,
                         "resets_at": w.get("resets_at")
-                        if w.get("resets_at") and w["resets_at"] > seen
+                        if window_has_reset(w) and w["resets_at"] > seen
                         else None,
                     }
                     for w in windows

@@ -19,7 +19,15 @@ from .checkouts import project_path
 from .availability import read_availability
 from .file_locks import acquire_exclusive_nowait
 from .peers import PeerStore
-from .quota_capture import atomic_json, process_info, read_json
+from .quota_capture import (
+    atomic_json,
+    finite,
+    pick_best_window,
+    process_info,
+    read_json,
+    window_exhausted,
+    window_has_reset,
+)
 from .quota_native import enrolled_agy_runtimes, enrolled_claude_clients
 from .quota_store import FRESH_SECONDS, RECORDER, applicable, current_blocking
 from .schema import has_recovery
@@ -441,30 +449,60 @@ def _incident(db, member, policy):
         )
     ):
         return "", None
-    windows = {
+    driver_windows = {
         w["bucket"]: w
         for w in json.loads(driver["snapshot"])["windows"]
         if applicable(w, "agy", own["model"])
     }
     blocking = current_blocking(json.loads(policy["blocking_windows"]), "agy", own["model"])
+    windows = dict(driver_windows)
     if own["account_key"] and blocking:
         peers = db.execute(
-            """SELECT snapshot FROM native_quota_sources
-               WHERE provider='agy' AND association='verified' AND account_key=? AND observed_at>?
-               ORDER BY observed_at ASC""",
-            (own["account_key"], driver["observed_at"]),
+            """SELECT source_id, observed_at, snapshot FROM native_quota_sources
+               WHERE provider='agy' AND association='verified' AND account_key=?""",
+            (own["account_key"],),
         ).fetchall()
+        cands_by_bucket = {}
+        max_at = max(
+            [driver["observed_at"]] + [p["observed_at"] for p in peers],
+            default=driver["observed_at"],
+        )
         for peer in peers:
             for w in json.loads(peer["snapshot"]).get("windows", []):
+                bucket = w.get("bucket")
                 if (
-                    w.get("bucket") in blocking
-                    and applicable(w, "agy", own["model"])
-                    and (w.get("remaining") == 0 or w.get("blocked"))
-                    and w.get("resets_at") is not None
+                    bucket not in blocking
+                    or not applicable(w, "agy", own["model"])
+                    or not window_exhausted(w)
+                    or not window_has_reset(w)
                 ):
-                    windows[w["bucket"]] = w
+                    continue
+                w_at = w.get("observed_at", peer["observed_at"])
+                drv = driver_windows.get(bucket)
+                drv_at = (
+                    drv.get("observed_at", driver["observed_at"])
+                    if drv is not None
+                    else policy["evidence_at"]
+                )
+                if finite(w_at) and (not finite(drv_at) or w_at >= drv_at):
+                    cands_by_bucket.setdefault(bucket, []).append(
+                        {
+                            "window": w,
+                            "w_at": w_at,
+                            "source_id": peer["source_id"],
+                        }
+                    )
+        for bucket, cands in cands_by_bucket.items():
+            max_at = max(c["w_at"] for c in cands)
+            best = pick_best_window(
+                [c for c in cands if c["w_at"] == max_at],
+                now=max_at,
+                allow_ended=True,
+            )
+            if best is not None:
+                windows[bucket] = best["window"]
     resets = [windows.get(bucket, {}).get("resets_at") for bucket in blocking]
-    reset = max(resets) if resets and all(r is not None for r in resets) else None
+    reset = max(resets) if resets and all(finite(r) and r > 0 for r in resets) else None
     key = hashlib.sha256(
         json.dumps(
             [driver["source_id"], own["account_key"], blocking, reset], sort_keys=True
