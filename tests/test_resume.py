@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,21 @@ from native_team.store import Store
 
 class ResumeFeatureTests(unittest.TestCase):
     def setUp(self):
+        if os.name == "posix" and hasattr(signal, "SIGALRM"):
+            test_name = self.id()
+
+            def _watchdog(_signum, _frame):
+                raise AssertionError(f"Test timed out after 90s: {test_name}")
+
+            prev_alarm = signal.signal(signal.SIGALRM, _watchdog)
+            signal.alarm(90)
+
+            def _cancel_watchdog():
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, prev_alarm)
+
+            self.addCleanup(_cancel_watchdog)
+
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name).resolve()
@@ -1486,6 +1502,15 @@ class ResumeFeatureTests(unittest.TestCase):
             ["iterm2_tab", "codex_desktop", "iterm2_tab", "iterm2_tab"],
         )
         self.assertEqual(popen_calls, [["open", f"codex://threads/{self.codex_uuid}"]])
+        # Explicit opener plans (`['open', url]`) MUST use `popen` even if host has `os.startfile`/open_url
+        popen_explicit = []
+        res_explicit = execute_launch_plans(
+            [plans_iterm[1]],
+            popen=lambda argv, **kw: popen_explicit.append(argv),
+            open_url=lambda url: self.fail(f"explicit opener plan must not call open_url({url!r})"),
+        )
+        self.assertEqual(res_explicit[0]["mode"], "codex_desktop")
+        self.assertEqual(popen_explicit, [["open", f"codex://threads/{self.codex_uuid}"]])
         # Two teams -> exactly 2 atomic `osascript -` calls: Team A has 2 tabs (len=7), Team B has 1 tab (len=5)
         self.assertEqual(len(run_calls), 2)
         self.assertEqual(run_calls[0][0][:3], ["/usr/bin/osascript", "-", "team"])
@@ -1816,19 +1841,141 @@ class ResumeFeatureTests(unittest.TestCase):
             self.assertEqual(listed.returncode, 0, listed.stderr)
             self.assertEqual(listed.stdout.splitlines(), ["win-one", "win-two"])
 
-    @unittest.skipIf(os.name == "nt", "POSIX PTY delayed resume runs on Linux/macOS")
-    def test_posix_pty_delayed_resume_end_to_end_and_non_tty_fallback(self):
+    def _run_posix_pty_case(
+        self,
+        tag,
+        agy_bin,
+        prompt_text,
+        *,
+        model=None,
+        effort=None,
+        settle=0.05,
+        ready_timeout=3.0,
+        trigger_file=None,
+        chunks=None,
+    ):
+        """Run `run_agy_delayed_resume` behind an outer PTY whose master is continuously drained.
+
+        Uses a single-purpose child subprocess (instead of a thread) to drain `outer_master`
+        and feed optional `chunks`, keeping the test process single-threaded before `pty.fork()`
+        while preventing macOS/BSD PTY output-queue stalls.
+        """
         import pty
-        import select
         import termios
 
+        cap_file = self.root / f"pty-cap-{tag}.bin"
+        stop_file = self.root / f"pty-stop-{tag}"
+        harness_code = "\n".join(
+            [
+                "import os, pathlib, select, sys, time",
+                "fd = int(sys.argv[1])",
+                "os.set_blocking(fd, False)",
+                f"cap_path = pathlib.Path({str(cap_file)!r})",
+                f"stop_path = pathlib.Path({str(stop_file)!r})",
+                f"trig_path = pathlib.Path({str(trigger_file)!r}) if {trigger_file is not None!r} else None",
+                f"chunks = {list(chunks or [])!r}",
+                "captured = bytearray()",
+                "sent = not bool(chunks)",
+                "send_idx = 0",
+                "next_send_at = None",
+                "deadline = time.monotonic() + 20.0",
+                "while time.monotonic() < deadline:",
+                "    if trig_path and not sent and trig_path.exists():",
+                "        if next_send_at is None:",
+                "            next_send_at = time.monotonic() + chunks[0][0]",
+                "        while send_idx < len(chunks) and time.monotonic() >= next_send_at:",
+                "            try:",
+                "                os.write(fd, chunks[send_idx][1])",
+                "            except OSError:",
+                "                sent = True",
+                "                break",
+                "            send_idx += 1",
+                "            if send_idx < len(chunks):",
+                "                next_send_at = time.monotonic() + chunks[send_idx][0]",
+                "            else:",
+                "                sent = True",
+                "    try:",
+                "        r, _, _ = select.select([fd], [], [], 0.01)",
+                "    except OSError:",
+                "        break",
+                "    if fd in r:",
+                "        try:",
+                "            data = os.read(fd, 4096)",
+                "        except BlockingIOError:",
+                "            data = None",
+                "        except OSError:",
+                "            break",
+                "        if data == b'':",
+                "            break",
+                "        if data:",
+                "            captured.extend(data)",
+                "    if stop_path.exists():",
+                "        while True:",
+                "            try:",
+                "                mr, _, _ = select.select([fd], [], [], 0.03)",
+                "            except OSError:",
+                "                break",
+                "            if fd not in mr:",
+                "                break",
+                "            try:",
+                "                more = os.read(fd, 4096)",
+                "            except OSError:",
+                "                break",
+                "            if not more:",
+                "                break",
+                "            captured.extend(more)",
+                "        break",
+                "cap_path.write_bytes(bytes(captured))",
+            ]
+        )
+
+        outer_master, outer_slave = pty.openpty()
+        orig_attrs = termios.tcgetattr(outer_slave)
+        harness = subprocess.Popen(
+            [sys.executable, "-c", harness_code, str(outer_master)],
+            pass_fds=(outer_master,),
+        )
+        restored_attrs = None
+        try:
+            rc = run_agy_delayed_resume(
+                str(agy_bin),
+                self.conv_offline,
+                prompt_text,
+                model=model,
+                effort=effort,
+                settle=settle,
+                ready_timeout=ready_timeout,
+                temp_dir=self.root,
+                pty_fds=(outer_slave, outer_slave),
+            )
+            restored_attrs = termios.tcgetattr(outer_slave)
+        finally:
+            try:
+                stop_file.write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+            try:
+                harness.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                harness.kill()
+                harness.wait(timeout=5)
+            for fd in (outer_master, outer_slave):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        captured = cap_file.read_bytes() if cap_file.is_file() else b""
+        return rc, orig_attrs, restored_attrs, captured
+
+    @unittest.skipIf(os.name == "nt", "POSIX PTY delayed resume runs on Linux/macOS")
+    def test_posix_pty_delayed_resume_end_to_end_and_non_tty_fallback(self):
         result_file = self.root / "pty-result.json"
         fake_agy = self.root / "fake-agy.py"
         fake_agy.write_text(
             "\n".join(
                 [
                     f"#!{sys.executable}",
-                    "import json, pathlib, sys, time",
+                    "import json, os, pathlib, select, sys, time",
                     "args = sys.argv[1:]",
                     "log_path = pathlib.Path(args[args.index('--log-file') + 1])",
                     "has_ctty = False",
@@ -1840,7 +1987,18 @@ class ResumeFeatureTests(unittest.TestCase):
                     "log_path.write_text('CLI ready for user input\\nStarting experiment refresh after login\\n', encoding='utf-8')",
                     "time.sleep(0.05)",
                     "log_path.write_text('CLI ready for user input\\nStarting experiment refresh after login\\nExperiments refreshed after login\\n', encoding='utf-8')",
-                    "line = sys.stdin.readline().rstrip('\\r\\n')",
+                    "fd = sys.stdin.fileno()",
+                    "raw_line = bytearray()",
+                    "deadline = time.monotonic() + 8.0",
+                    "while time.monotonic() < deadline:",
+                    "    if select.select([fd], [], [], 0.05)[0]:",
+                    "        chunk = os.read(fd, 4096)",
+                    "        if not chunk:",
+                    "            break",
+                    "        raw_line.extend(chunk)",
+                    "        if b'\\n' in raw_line or b'\\r' in raw_line:",
+                    "            break",
+                    "line = raw_line.decode('utf-8', 'replace').splitlines()[0] if raw_line else ''",
                     f"pathlib.Path({str(result_file)!r}).write_text(json.dumps({{'argv': args, 'has_ctty': has_ctty, 'prompt': line}}), encoding='utf-8')",
                     "sys.stdout.write('FAKE_AGY_DONE\\n')",
                     "sys.stdout.flush()",
@@ -1851,35 +2009,16 @@ class ResumeFeatureTests(unittest.TestCase):
         )
         os.chmod(fake_agy, 0o755)
 
-        outer_master, outer_slave = pty.openpty()
-        os.set_blocking(outer_master, False)
-        orig_attrs = termios.tcgetattr(outer_slave)
-        captured_out = bytearray()
-        try:
-            prompt_text = "请恢复 Native Team 连接 (POSIX PTY)"
-            rc = run_agy_delayed_resume(
-                str(fake_agy),
-                self.conv_offline,
-                prompt_text,
-                model="gemini-4-carbon-high",
-                effort="high",
-                settle=0.05,
-                ready_timeout=8.0,
-                temp_dir=self.root,
-                pty_fds=(outer_slave, outer_slave),
-            )
-            restored_attrs = termios.tcgetattr(outer_slave)
-            while select.select([outer_master], [], [], 0.05)[0]:
-                try:
-                    chunk = os.read(outer_master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                captured_out.extend(chunk)
-        finally:
-            os.close(outer_master)
-            os.close(outer_slave)
+        prompt_text = "请恢复 Native Team 连接 (POSIX PTY)"
+        rc, orig_attrs, restored_attrs, captured_out = self._run_posix_pty_case(
+            "ready-e2e",
+            fake_agy,
+            prompt_text,
+            model="gemini-4-carbon-high",
+            effort="high",
+            settle=0.05,
+            ready_timeout=8.0,
+        )
 
         self.assertEqual(rc, 0)
         self.assertEqual(restored_attrs, orig_attrs)
@@ -1892,7 +2031,7 @@ class ResumeFeatureTests(unittest.TestCase):
         self.assertIn("--effort", payload["argv"])
         self.assertIn("high", payload["argv"])
         self.assertNotIn("-i", payload["argv"])
-        self.assertIn(b"FAKE_AGY_DONE", bytes(captured_out))
+        self.assertIn(b"FAKE_AGY_DONE", captured_out)
         self.assertEqual(list(self.root.glob("nt-agy-resume-*.log")), [])
 
         # POSIX PTY user-input guard: if HandleUserInput appears before injection, do NOT inject
@@ -1918,20 +2057,13 @@ class ResumeFeatureTests(unittest.TestCase):
             encoding="utf-8",
         )
         os.chmod(guard_agy, 0o755)
-        gm, gs = pty.openpty()
-        try:
-            rc_guard = run_agy_delayed_resume(
-                str(guard_agy),
-                self.conv_offline,
-                "must-not-inject-on-posix-pty",
-                settle=0.05,
-                ready_timeout=3.0,
-                temp_dir=self.root,
-                pty_fds=(gs, gs),
-            )
-        finally:
-            os.close(gm)
-            os.close(gs)
+        rc_guard, _, _, _ = self._run_posix_pty_case(
+            "guard",
+            guard_agy,
+            "must-not-inject-on-posix-pty",
+            settle=0.05,
+            ready_timeout=3.0,
+        )
         self.assertEqual(rc_guard, 0)
         self.assertEqual(json.loads(guard_file.read_text(encoding="utf-8"))["got"], "")
         self.assertEqual(list(self.root.glob("nt-agy-resume-*.log")), [])
@@ -2109,8 +2241,6 @@ class ResumeFeatureTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX PTY delayed resume runs on Linux/macOS")
     def test_posix_pty_user_takeover_and_readiness_gates(self):
-        import pty
-
         def _make_raw_fake_cli(script_name, result_file, log_lines, *, wait_seconds=0.85, trigger_file=None, trigger_after_bytes=None):
             path = self.root / script_name
             path.write_text(
@@ -2122,7 +2252,7 @@ class ResumeFeatureTests(unittest.TestCase):
                         "log_path = pathlib.Path(args[args.index('--log-file') + 1])",
                         "fd = sys.stdin.fileno()",
                         "old = termios.tcgetattr(fd)",
-                        "tty.setraw(fd)",
+                        "tty.setraw(fd, termios.TCSANOW)",
                         "buf = bytearray()",
                         "triggered = False",
                         f"log_text = {log_lines!r}",
@@ -2146,7 +2276,7 @@ class ResumeFeatureTests(unittest.TestCase):
                         "                pathlib.Path(trigger_path).write_text('go', encoding='utf-8')",
                         "                triggered = True",
                         "finally:",
-                        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)",
+                        "    termios.tcsetattr(fd, termios.TCSANOW, old)",
                         f"pathlib.Path({str(result_file)!r}).write_text(json.dumps({{'raw': buf.decode('utf-8', 'replace')}}), encoding='utf-8')",
                     ]
                 )
@@ -2155,24 +2285,6 @@ class ResumeFeatureTests(unittest.TestCase):
             )
             os.chmod(path, 0o755)
             return path
-
-        def _spawn_feeder(master_fd, trigger_file, chunks_with_delays):
-            if isinstance(chunks_with_delays, bytes):
-                chunks_with_delays = [(0.0, chunks_with_delays)]
-            code = (
-                "import os, pathlib, sys, time; "
-                "fd = int(sys.argv[1]); trig = pathlib.Path(sys.argv[2]); "
-                "deadline = time.monotonic() + 5.0\n"
-                "while not trig.exists() and time.monotonic() < deadline:\n"
-                "    time.sleep(0.01)\n"
-                f"for delay, payload in {chunks_with_delays!r}:\n"
-                "    if delay > 0: time.sleep(delay)\n"
-                "    os.write(fd, payload)\n"
-            )
-            return subprocess.Popen(
-                [sys.executable, "-c", code, str(master_fd), str(trigger_file)],
-                pass_fds=(master_fd,),
-            )
 
         # Unit check on 3-state _TerminalInputClassifier
         clf = _TerminalInputClassifier()
@@ -2200,23 +2312,18 @@ class ResumeFeatureTests(unittest.TestCase):
         r1 = self.root / "pty-term-report.json"
         t1 = self.root / "trig-term-report"
         c1 = _make_raw_fake_cli("fake-term-report.py", r1, ready_log, wait_seconds=1.15, trigger_file=t1)
-        m1, s1 = pty.openpty()
-        f1 = _spawn_feeder(
-            m1,
-            t1,
-            [
+        rc1, _, _, _ = self._run_posix_pty_case(
+            "term-report",
+            c1,
+            "AUTO_REJOIN",
+            settle=0.15,
+            ready_timeout=3.0,
+            trigger_file=t1,
+            chunks=[
                 (0.02, b"\x1b[?62;22c\x1b]11;rgb:0000/"),
                 (0.03, b"0000/0000\x07\x1b[1;1R\x1b[I"),
             ],
         )
-        try:
-            rc1 = run_agy_delayed_resume(
-                str(c1), self.conv_offline, "AUTO_REJOIN", settle=0.15, ready_timeout=3.0, temp_dir=self.root, pty_fds=(s1, s1)
-            )
-        finally:
-            f1.wait(timeout=5)
-            os.close(m1)
-            os.close(s1)
         self.assertEqual(rc1, 0)
         got1 = json.loads(r1.read_text(encoding="utf-8"))["raw"]
         self.assertIn("AUTO_REJOIN\r", got1)
@@ -2225,16 +2332,15 @@ class ResumeFeatureTests(unittest.TestCase):
         r2 = self.root / "pty-early-draft.json"
         t2 = self.root / "trig-early-draft"
         c2 = _make_raw_fake_cli("fake-early-draft.py", r2, ready_log, wait_seconds=1.2, trigger_file=t2)
-        m2, s2 = pty.openpty()
-        f2 = _spawn_feeder(m2, t2, [(0.08, b"UNSENT_DRAFT_")])
-        try:
-            rc2 = run_agy_delayed_resume(
-                str(c2), self.conv_offline, "AUTO_REJOIN", settle=0.45, ready_timeout=3.0, temp_dir=self.root, pty_fds=(s2, s2)
-            )
-        finally:
-            f2.wait(timeout=5)
-            os.close(m2)
-            os.close(s2)
+        rc2, _, _, _ = self._run_posix_pty_case(
+            "early-draft",
+            c2,
+            "AUTO_REJOIN",
+            settle=0.45,
+            ready_timeout=3.0,
+            trigger_file=t2,
+            chunks=[(0.08, b"UNSENT_DRAFT_")],
+        )
         self.assertEqual(rc2, 0)
         got2 = json.loads(r2.read_text(encoding="utf-8"))["raw"]
         self.assertEqual(got2, "UNSENT_DRAFT_")
@@ -2250,16 +2356,15 @@ class ResumeFeatureTests(unittest.TestCase):
             trigger_file=t3,
             trigger_after_bytes=b"AUTO_REJOIN",
         )
-        m3, s3 = pty.openpty()
-        f3 = _spawn_feeder(m3, t3, [(0.02, b"_USER_EDIT")])
-        try:
-            rc3 = run_agy_delayed_resume(
-                str(c3), self.conv_offline, "AUTO_REJOIN", settle=0.05, ready_timeout=3.0, temp_dir=self.root, pty_fds=(s3, s3)
-            )
-        finally:
-            f3.wait(timeout=5)
-            os.close(m3)
-            os.close(s3)
+        rc3, _, _, _ = self._run_posix_pty_case(
+            "mid-edit",
+            c3,
+            "AUTO_REJOIN",
+            settle=0.05,
+            ready_timeout=3.0,
+            trigger_file=t3,
+            chunks=[(0.02, b"_USER_EDIT")],
+        )
         self.assertEqual(rc3, 0)
         got3 = json.loads(r3.read_text(encoding="utf-8"))["raw"]
         self.assertEqual(got3, "AUTO_REJOIN_USER_EDIT")
@@ -2269,14 +2374,9 @@ class ResumeFeatureTests(unittest.TestCase):
         # Case 4: Missing readiness (e.g. native permission/trust dialog) MUST NOT inject prompt or CR on timeout
         r4 = self.root / "pty-missing-ready.json"
         c4 = _make_raw_fake_cli("fake-missing-ready.py", r4, "", wait_seconds=0.95)
-        m4, s4 = pty.openpty()
-        try:
-            rc4 = run_agy_delayed_resume(
-                str(c4), self.conv_offline, "AUTO_REJOIN", settle=0.05, ready_timeout=0.5, temp_dir=self.root, pty_fds=(s4, s4)
-            )
-        finally:
-            os.close(m4)
-            os.close(s4)
+        rc4, _, _, _ = self._run_posix_pty_case(
+            "missing-ready", c4, "AUTO_REJOIN", settle=0.05, ready_timeout=0.5
+        )
         self.assertEqual(rc4, 0)
         self.assertEqual(json.loads(r4.read_text(encoding="utf-8"))["raw"], "")
 
@@ -2289,14 +2389,9 @@ class ResumeFeatureTests(unittest.TestCase):
             "Starting experiment refresh after login\n"
         )
         c5 = _make_raw_fake_cli("fake-wave2-timeout.py", r5, wave2_stuck, wait_seconds=0.95)
-        m5, s5 = pty.openpty()
-        try:
-            rc5 = run_agy_delayed_resume(
-                str(c5), self.conv_offline, "AUTO_REJOIN", settle=0.05, ready_timeout=0.5, temp_dir=self.root, pty_fds=(s5, s5)
-            )
-        finally:
-            os.close(m5)
-            os.close(s5)
+        rc5, _, _, _ = self._run_posix_pty_case(
+            "wave2-timeout", c5, "AUTO_REJOIN", settle=0.05, ready_timeout=0.5
+        )
         self.assertEqual(rc5, 0)
         self.assertEqual(json.loads(r5.read_text(encoding="utf-8"))["raw"], "")
 
@@ -2313,16 +2408,15 @@ class ResumeFeatureTests(unittest.TestCase):
             c_early = _make_raw_fake_cli(
                 f"fake-early-{label}.py", r_early, ready_log, wait_seconds=1.1, trigger_file=t_early
             )
-            me, se = pty.openpty()
-            fe = _spawn_feeder(me, t_early, seq_chunks)
-            try:
-                rce = run_agy_delayed_resume(
-                    str(c_early), self.conv_offline, "AUTO_REJOIN", settle=0.25, ready_timeout=3.0, temp_dir=self.root, pty_fds=(se, se)
-                )
-            finally:
-                fe.wait(timeout=5)
-                os.close(me)
-                os.close(se)
+            rce, _, _, _ = self._run_posix_pty_case(
+                f"early-{label}",
+                c_early,
+                "AUTO_REJOIN",
+                settle=0.25,
+                ready_timeout=3.0,
+                trigger_file=t_early,
+                chunks=seq_chunks,
+            )
             self.assertEqual(rce, 0)
             self.assertEqual(json.loads(r_early.read_text(encoding="utf-8"))["raw"], expected_suffix)
 
@@ -2337,16 +2431,15 @@ class ResumeFeatureTests(unittest.TestCase):
                 trigger_file=t_mid,
                 trigger_after_bytes=b"AUTO_REJOIN",
             )
-            mm, sm = pty.openpty()
-            fm = _spawn_feeder(mm, t_mid, seq_chunks)
-            try:
-                rcm = run_agy_delayed_resume(
-                    str(c_mid), self.conv_offline, "AUTO_REJOIN", settle=0.05, ready_timeout=3.0, temp_dir=self.root, pty_fds=(sm, sm)
-                )
-            finally:
-                fm.wait(timeout=5)
-                os.close(mm)
-                os.close(sm)
+            rcm, _, _, _ = self._run_posix_pty_case(
+                f"mid-{label}",
+                c_mid,
+                "AUTO_REJOIN",
+                settle=0.05,
+                ready_timeout=3.0,
+                trigger_file=t_mid,
+                chunks=seq_chunks,
+            )
             self.assertEqual(rcm, 0)
             got_mid = json.loads(r_mid.read_text(encoding="utf-8"))["raw"]
             self.assertEqual(got_mid, "AUTO_REJOIN" + expected_suffix)

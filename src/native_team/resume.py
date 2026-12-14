@@ -1561,7 +1561,7 @@ def _run_posix_pty_delayed_resume(
         os.set_blocking(master_fd, False)
 
         if old_tty is not None:
-            tty.setraw(stdin_fd)
+            tty.setraw(stdin_fd, termios.TCSANOW)
             raw_enabled = True
 
         if (
@@ -1761,7 +1761,7 @@ def _run_posix_pty_delayed_resume(
                 pass
         if raw_enabled and old_tty is not None:
             try:
-                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, old_tty)
             except (termios.error, OSError):
                 pass
         if watcher is not None:
@@ -2709,8 +2709,12 @@ def execute_launch_plans(
                 )
         elif launcher == "codex_desktop":
             link = plan.get("deep_link") or plan["launch_argv"][-1]
+            # Plans carrying an explicit OS opener (e.g. `['open', url]` on macOS or
+            # `['xdg-open', url]` on Linux) dispatch via `popen`; bare-URL Windows plans
+            # (`[url]`) dispatch via `open_url` (defaulting to `os.startfile` on Windows).
+            use_opener_argv = len(plan["launch_argv"]) > 1
             try:
-                if open_url is not None:
+                if not use_opener_argv and open_url is not None:
                     open_url(link)
                 else:
                     popen(plan["launch_argv"], cwd=cwd)
