@@ -1967,6 +1967,38 @@ class ResumeFeatureTests(unittest.TestCase):
         captured = cap_file.read_bytes() if cap_file.is_file() else b""
         return rc, orig_attrs, restored_attrs, captured
 
+    def _assert_termios_restored(self, orig_attrs, restored_attrs):
+        import termios
+
+        names = ("iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc")
+        # On Darwin/XNU, restoring ICANON with TCSANOW can leave transient kernel
+        # PENDIN (0x20000000) set in lflag; preserve exact comparison on Linux
+        # and across all other flags and cc entries.
+        darwin_pendin = (
+            getattr(termios, "PENDIN", 0x20000000) if sys.platform == "darwin" else 0
+        )
+        diffs = []
+        for idx, (orig_v, rest_v) in enumerate(zip(orig_attrs, restored_attrs)):
+            name = names[idx] if idx < len(names) else f"field[{idx}]"
+            if idx == 3 and darwin_pendin:
+                if (orig_v & ~darwin_pendin) != (rest_v & ~darwin_pendin):
+                    diffs.append(
+                        f"{idx}:{name} orig=0x{orig_v:x} restored=0x{rest_v:x} xor=0x{orig_v ^ rest_v:x}"
+                    )
+            elif orig_v != rest_v:
+                if isinstance(orig_v, int) and isinstance(rest_v, int):
+                    diffs.append(
+                        f"{idx}:{name} orig=0x{orig_v:x} restored=0x{rest_v:x} xor=0x{orig_v ^ rest_v:x}"
+                    )
+                else:
+                    diffs.append(f"{idx}:{name} orig={orig_v!r} restored={rest_v!r}")
+        if diffs or len(orig_attrs) != len(restored_attrs):
+            self.fail(
+                "termios attributes not restored"
+                + (f" (len {len(orig_attrs)} vs {len(restored_attrs)})" if len(orig_attrs) != len(restored_attrs) else "")
+                + (": " + "; ".join(diffs) if diffs else "")
+            )
+
     @unittest.skipIf(os.name == "nt", "POSIX PTY delayed resume runs on Linux/macOS")
     def test_posix_pty_delayed_resume_end_to_end_and_non_tty_fallback(self):
         result_file = self.root / "pty-result.json"
@@ -2021,7 +2053,7 @@ class ResumeFeatureTests(unittest.TestCase):
         )
 
         self.assertEqual(rc, 0)
-        self.assertEqual(restored_attrs, orig_attrs)
+        self._assert_termios_restored(orig_attrs, restored_attrs)
         self.assertTrue(result_file.is_file(), f"PTY child output: {captured_out!r}")
         payload = json.loads(result_file.read_text(encoding="utf-8"))
         self.assertTrue(payload["has_ctty"], "pty.fork() must establish a controlling /dev/tty")
