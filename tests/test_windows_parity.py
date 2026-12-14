@@ -253,14 +253,16 @@ class WindowsLiveParityTests(unittest.TestCase):
             self.assertEqual(model_events[0]["model"], "Gemini 4 Neon (XHigh)")
             self.assertEqual(len(detail2["workflow"]["model_spans"]["system"]), 2)
 
-            # 3. Quota exhausted -> sleeping / cooldown hold
+            # 3. Quota exhausted -> sleeping / cooldown hold. The five-hour window keeps the reset
+            # it reported above: a reading whose reset is more than five minutes earlier than the
+            # held one is an older view of the account and never replaces it (select_window).
             res3 = capture_agy(
                 {
                     "conversation_id": "conv-win-1",
                     "email": "user@example.test",
                     "model": {"id": "Gemini 4 Neon (XHigh)"},
                     "quota": {
-                        "gemini-5h": {"remaining_fraction": 0.0, "reset_time": now + 3600},
+                        "gemini-5h": {"remaining_fraction": 0.0, "reset_time": now + 18000},
                         "gemini-weekly": {"remaining_fraction": 0.05, "reset_time": now + 86400 * 4},
                     },
                 },
