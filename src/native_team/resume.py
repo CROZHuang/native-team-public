@@ -5,14 +5,18 @@ without writing plaintext conversation UUIDs into the shared team ledger.
 """
 
 import base64
+from collections import deque
 import ctypes
+import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -63,6 +67,11 @@ def default_agy_home():
 def default_codex_home():
     override = os.environ.get("CODEX_HOME")
     return Path(override).expanduser() if override else Path.home() / ".codex"
+
+
+def default_claude_home():
+    override = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(override).expanduser() if override else Path.home() / ".claude"
 
 
 def valid_session_id(value):
@@ -178,6 +187,67 @@ def read_codex_session_model(session_id, *, codex_home=None):
                 )
                 if model or effort:
                     return model, effort, mtime
+            if file_size <= window:
+                break
+    return "", "", 0.0
+
+
+def read_claude_session_model(session_id, *, claude_home=None):
+    """Return `(model, effort, mtime)` from a local Claude Code session JSONL tail (read-only)."""
+    sid = valid_session_id(session_id)
+    if not sid:
+        return "", "", 0.0
+    root = Path(claude_home) if claude_home is not None else default_claude_home()
+    projects_dir = root / "projects"
+    if not projects_dir.is_dir():
+        return "", "", 0.0
+    try:
+        matches = sorted(
+            projects_dir.glob(f"*/{sid}.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return "", "", 0.0
+    for match in matches[:3]:
+        try:
+            file_size = match.stat().st_size
+        except OSError:
+            continue
+        for window in (65536, 524288, 2097152):
+            lines, mtime = _read_tail_lines(match, max_bytes=window)
+            model = ""
+            effort = ""
+            for line in reversed(lines):
+                if not line.strip():
+                    continue
+                if '"model"' not in line and '"effort' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("isSidechain"):
+                    continue
+                msg = obj.get("message")
+                raw_msg_model = msg.get("model") if isinstance(msg, dict) else None
+                if raw_msg_model is not None:
+                    if not isinstance(raw_msg_model, str) or not valid_model_name(raw_msg_model):
+                        continue
+                if not effort:
+                    eff = valid_effort_level(
+                        obj.get("effort") or obj.get("effortLevel") or ""
+                    )
+                    if eff:
+                        effort = eff
+                if not model and isinstance(raw_msg_model, str):
+                    cand = valid_model_name(raw_msg_model)
+                    if cand:
+                        model = cand
+                if model and effort:
+                    return model, effort, mtime
+            if model or effort:
+                return model, effort, mtime
             if file_size <= window:
                 break
     return "", "", 0.0
@@ -326,9 +396,10 @@ def wt_window_target(team_name, *, team_id=None, project="", window_mode="team")
     return f"nt-{slug}-{digest8}" if slug else f"nt-{digest8}"
 
 
-def detect_codex_desktop():
+def detect_codex_desktop(*, platform=None, app_paths=None, ps_runner=subprocess.run):
     """Lightweight stdlib check for Codex Desktop protocol (`codex://`) and running UI process."""
-    if os.name == "nt":
+    plat = sys.platform if platform is None else platform
+    if plat == "win32":
         import winreg
 
         installed = False
@@ -357,11 +428,35 @@ def detect_codex_desktop():
             except Exception:
                 running_ui = False
         return {"installed": installed, "running": running_ui}
-    if sys.platform == "darwin":
-        return {
-            "installed": Path("/Applications/Codex.app").is_dir(),
-            "running": False,
-        }
+    if plat == "darwin":
+        candidates = (
+            [Path(p) for p in app_paths]
+            if app_paths is not None
+            else [
+                Path("/Applications/Codex.app"),
+                Path.home() / "Applications/Codex.app",
+            ]
+        )
+        installed = any(p.is_dir() for p in candidates)
+        running_ui = False
+        if installed:
+            try:
+                proc = ps_runner(
+                    ["ps", "-axo", "args="],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        if "/Codex.app/Contents/MacOS/" in line:
+                            running_ui = True
+                            break
+            except (OSError, subprocess.SubprocessError):
+                running_ui = False
+        return {"installed": installed, "running": running_ui}
     return {"installed": False, "running": False}
 
 
@@ -524,7 +619,9 @@ def _lookup_binding(bindings, member_id, project, alias):
     return None
 
 
-def resolve_member_sessions(db, state, members, *, agy_home=None, codex_home=None):
+def resolve_member_sessions(
+    db, state, members, *, agy_home=None, codex_home=None, claude_home=None, inherit_model=True
+):
     """Resolve `{member_id: {session_id, source, model, effort, model_source}}` across providers."""
     state_dir = Path(state).expanduser().resolve()
     bindings = load_session_bindings(state_dir)
@@ -585,9 +682,18 @@ def resolve_member_sessions(db, state, members, *, agy_home=None, codex_home=Non
             model = quota_model
             effort = ""
             model_source = "quota" if model else None
-            if provider == "codex" and sid:
+            if inherit_model and provider == "codex" and sid:
                 sess_model, sess_effort, sess_ts = read_codex_session_model(
                     sid, codex_home=codex_home
+                )
+                if sess_effort:
+                    effort = sess_effort
+                if sess_model and (not model or sess_ts >= quota_ts):
+                    model = sess_model
+                    model_source = "session"
+            elif inherit_model and provider == "claude" and sid:
+                sess_model, sess_effort, sess_ts = read_claude_session_model(
+                    sid, claude_home=claude_home
                 )
                 if sess_effort:
                     effort = sess_effort
@@ -633,7 +739,7 @@ def resolve_member_sessions(db, state, members, *, agy_home=None, codex_home=Non
             sid = None
             src = None
 
-        if sid:
+        if inherit_model and sid:
             tx_model, tx_ts = read_agy_session_model(sid, agy_home=agy_home)
             if tx_model and (not model or tx_ts > model_ts):
                 model = tx_model
@@ -649,7 +755,16 @@ def resolve_member_sessions(db, state, members, *, agy_home=None, codex_home=Non
     return resolved
 
 
-def inspect_resume(state, *, project=None, agy_home=None, codex_home=None, codex_desktop=None):
+def inspect_resume(
+    state,
+    *,
+    project=None,
+    agy_home=None,
+    codex_home=None,
+    claude_home=None,
+    codex_desktop=None,
+    inherit_model=True,
+):
     """Build a complete read-only snapshot of teams, live lock/wait states, and resolved session IDs."""
     state_dir = Path(state).expanduser().resolve()
     proj_filter = str(project_path(state_dir, project)) if project is not None else None
@@ -707,7 +822,13 @@ def inspect_resume(state, *, project=None, agy_home=None, codex_home=None, codex
             all_members.extend(mrows)
 
         resolved_map = resolve_member_sessions(
-            db, state_dir, all_members, agy_home=agy_home, codex_home=codex_home
+            db,
+            state_dir,
+            all_members,
+            agy_home=agy_home,
+            codex_home=codex_home,
+            claude_home=claude_home,
+            inherit_model=inherit_model,
         )
 
         teams_out = []
@@ -844,7 +965,7 @@ def reconnect_prompt(provider, project, alias, *, windows=None):
             f"请恢复 Native Team 连接：先调用 team_join(project='{proj_clean}', alias='{alias_clean}') 确认当前会话身份，"
             "再对所在团队执行 peer_sync 与 peer_ack 同步最新上下文，最后简短汇报归位状态。"
         )
-    if provider == "agy" and windows:
+    if provider == "agy":
         return (
             f"请恢复 Native Team 连接：先调用 team_join(project='{proj_clean}', alias='{alias_clean}') 重新绑定当前会话，"
             "再对所在团队执行 peer_sync 与 peer_ack 同步最新上下文，若有待办请继续处理，空闲时请用 IsDaemon=true 挂起单个后台 native-team wait (--mode actionable) 监听并简短汇报归位状态。"
@@ -874,6 +995,152 @@ def powershell_encoded_command(checkout, title, banner_lines, argv):
     lines.append(invocation)
     script = "\r\n".join(lines)
     return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+def posix_shell_script(checkout, title, banner_lines, argv, *, stay_open=True):
+    """Build a fail-closed POSIX `/bin/sh` launch script with title, cyan banner, and optional stay-open shell."""
+    q_checkout = shlex.quote(str(checkout))
+    parts = [f"printf '\\033]0;%s\\007' {shlex.quote(str(title))}"]
+    for bline in banner_lines:
+        parts.append(f"printf '\\033[36m%s\\033[0m\\n' {shlex.quote(str(bline))}")
+    fail_action = (
+        'if [ -t 0 ] && [ -t 1 ]; then exec "${SHELL:-/bin/sh}"; fi; exit 1'
+        if stay_open
+        else "exit 1"
+    )
+    parts.append(
+        f"cd {q_checkout} || {{ "
+        f"printf '\\033[31m[Native Team Resume] 无法进入工作目录: %s，已中止启动。\\033[0m\\n' {q_checkout} >&2; "
+        f"{fail_action}; }}"
+    )
+    parts.append(shlex.join([str(part) for part in argv]))
+    if stay_open:
+        parts.append(
+            'rc=$?; if [ "$rc" -ne 0 ]; then '
+            "printf '\\033[33m[Native Team Resume] 进程已退出 (code=%s)，保留当前终端以便排查。\\033[0m\\n' \"$rc\"; "
+            'fi; exec "${SHELL:-/bin/sh}"'
+        )
+    return "; ".join(parts)
+
+
+def iterm2_applescript():
+    """AppleScript that batches team tabs into one iTerm2 window (`team`) or active window (`current`).
+
+    Expects arguments via `osascript - <window_mode> <title1> <cmd1> [<title2> <cmd2> ...]`.
+    Uses iTerm2's native AppleScript dictionary (no macOS Accessibility permission required).
+    """
+    return "\n".join(
+        [
+            "on run argv",
+            "  set winMode to item 1 of argv",
+            "  set total to count of argv",
+            '  tell application id "com.googlecode.iterm2"',
+            "    activate",
+            '    if winMode is "current" and (count of windows) > 0 then',
+            "      set targetWin to current window",
+            "      set useExisting to true",
+            "    else",
+            "      set targetWin to (create window with default profile)",
+            "      set useExisting to false",
+            "    end if",
+            "    set idx to 2",
+            "    set isFirst to true",
+            "    repeat while idx < total",
+            "      set tabTitle to item idx of argv",
+            "      set cmdText to item (idx + 1) of argv",
+            "      if isFirst and (not useExisting) then",
+            "        tell current session of targetWin",
+            "          try",
+            "            set name to tabTitle",
+            "          end try",
+            "          write text cmdText",
+            "        end tell",
+            "      else",
+            "        tell targetWin",
+            "          set newTab to (create tab with default profile)",
+            "          tell current session of newTab",
+            "            try",
+            "              set name to tabTitle",
+            "            end try",
+            "            write text cmdText",
+            "          end tell",
+            "        end tell",
+            "      end if",
+            "      set isFirst to false",
+            "      set idx to idx + 2",
+            "    end repeat",
+            "  end tell",
+            "end run",
+        ]
+    )
+
+
+def macos_terminal_applescript():
+    """AppleScript that opens Terminal.app windows with custom titles via `do script`.
+
+    Expects arguments via `osascript - <title1> <cmd1> [<title2> <cmd2> ...]`.
+    Avoids `System Events` keystrokes so no macOS Accessibility permission is required.
+    """
+    return "\n".join(
+        [
+            "on run argv",
+            "  set total to count of argv",
+            '  tell application id "com.apple.Terminal"',
+            "    activate",
+            "    set idx to 1",
+            "    repeat while idx < total",
+            "      set tabTitle to item idx of argv",
+            "      set cmdText to item (idx + 1) of argv",
+            "      set newTab to do script cmdText",
+            "      try",
+            "        set custom title of newTab to tabTitle",
+            "      end try",
+            "      set idx to idx + 2",
+            "    end repeat",
+            "  end tell",
+            "end run",
+        ]
+    )
+
+
+def detect_posix_terminal(*, platform=None, env=None, which=shutil.which, app_exists=None):
+    """Select the native POSIX terminal launcher for Linux or macOS."""
+    plat = sys.platform if platform is None else platform
+    environ = os.environ if env is None else env
+    has_app = (lambda p: Path(p).is_dir()) if app_exists is None else app_exists
+    is_ssh = bool(environ.get("SSH_CONNECTION") or environ.get("SSH_TTY"))
+
+    tmux_bin = which("tmux")
+    if environ.get("TMUX") and tmux_bin:
+        return {"launcher": "tmux", "binary": tmux_bin}
+
+    if plat == "darwin" and not is_ssh:
+        osa_bin = which("osascript")
+        if not osa_bin and which is shutil.which and Path("/usr/bin/osascript").is_file():
+            osa_bin = "/usr/bin/osascript"
+        if osa_bin:
+            term_prog = environ.get("TERM_PROGRAM") or ""
+            if term_prog == "iTerm.app" or environ.get("ITERM_SESSION_ID"):
+                return {"launcher": "iterm2", "binary": osa_bin}
+            if term_prog == "Apple_Terminal":
+                return {"launcher": "macos_terminal", "binary": osa_bin}
+            if has_app("/Applications/iTerm.app") or has_app(
+                Path.home() / "Applications/iTerm.app"
+            ):
+                return {"launcher": "iterm2", "binary": osa_bin}
+            return {"launcher": "macos_terminal", "binary": osa_bin}
+
+    if plat.startswith("linux") and (
+        environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY")
+    ):
+        gt_bin = which("gnome-terminal")
+        if gt_bin:
+            return {"launcher": "gnome_terminal", "binary": gt_bin}
+
+    if tmux_bin:
+        return {"launcher": "tmux_session", "binary": tmux_bin}
+
+    return {"launcher": "shell", "binary": None}
 
 
 def win_write_console_input(text):
@@ -982,6 +1249,546 @@ def win_write_console_input(text):
         kernel32.CloseHandle(handle)
 
 
+class _PtyChildHandle:
+    """Thread-safe exit-status wrapper for a POSIX `pty.fork()` child PID."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self._lock = threading.Lock()
+        self._returncode = None
+
+    def poll(self):
+        with self._lock:
+            if self._returncode is not None:
+                return self._returncode
+            try:
+                wpid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                self._returncode = 0
+                return self._returncode
+            if wpid == self.pid:
+                self._returncode = os.waitstatus_to_exitcode(status)
+            return self._returncode
+
+    def wait(self):
+        with self._lock:
+            if self._returncode is not None:
+                return self._returncode
+        while True:
+            try:
+                wpid, status = os.waitpid(self.pid, 0)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                with self._lock:
+                    if self._returncode is None:
+                        self._returncode = 0
+                    return self._returncode
+            if wpid == self.pid:
+                code = os.waitstatus_to_exitcode(status)
+                with self._lock:
+                    self._returncode = code
+                return code
+
+
+def _sync_pty_winsize(stdout_fd, stdin_fd, master_fd):
+    """Copy current TTY window size onto `master_fd` using stdlib `termios` constants."""
+    import fcntl
+    import termios
+
+    packed = None
+    for fd in (stdout_fd, stdin_fd):
+        if fd is None:
+            continue
+        try:
+            packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+            break
+        except OSError:
+            continue
+    if packed is None:
+        packed = struct.pack("HHHH", 24, 80, 0, 0)
+    try:
+        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, packed)
+    except OSError:
+        pass
+
+
+def _write_all_fd(fd, data):
+    """Write all bytes in `data` to `fd`, tolerating `EINTR` and temporary `EAGAIN`."""
+    import select
+
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                break
+            written += n
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            try:
+                select.select([], [fd], [], 0.2)
+            except (InterruptedError, OSError, ValueError):
+                break
+        except OSError:
+            break
+
+
+_TERM_REPORT_TOKEN_RE = re.compile(
+    rb"(?:"
+    rb"\x1b\[[?>=][0-9;]*[cuRn]"
+    rb"|\x1b\[[0-9;]*[Rnt]"
+    rb"|\x1b\[\??[0-9;]*\$y"
+    rb"|\x1b\[[IO]"
+    rb"|\x1b\][0-9]+;[^\x07\x1b]*(?:\x07|\x1b\\)"
+    rb"|\x1bP[0-9>!][^\x1b]*\x1b\\"
+    rb"|\x1b_G[^\x1b]*\x1b\\"
+    rb")"
+)
+_TERM_REPORT_INCOMPLETE_RE = re.compile(
+    rb"^(?:"
+    rb"\x1b\[[?>=]?[0-9;]*\$?"
+    rb"|\x1b\](?:[0-9]*(?:;[^\x07\x1b]*)?)?\x1b?"
+    rb"|\x1bP(?:[0-9>!][^\x1b]*)?\x1b?"
+    rb"|\x1b_(?:G[^\x1b]*)?\x1b?"
+    rb")$"
+)
+
+
+class _TerminalInputClassifier:
+    """Classify stdin chunks into `'clean'` (complete replies), `'pending'` (partial reply), or `'user'`."""
+
+    def __init__(self):
+        self._buf = bytearray()
+
+    def classify(self, chunk):
+        if not chunk:
+            return "pending" if self._buf else "clean"
+        self._buf.extend(chunk)
+        while self._buf:
+            data = bytes(self._buf)
+            match = _TERM_REPORT_TOKEN_RE.match(data)
+            if match:
+                del self._buf[: match.end()]
+                continue
+            if len(data) <= 512 and _TERM_REPORT_INCOMPLETE_RE.match(data):
+                return "pending"
+            self._buf.clear()
+            return "user"
+        return "clean"
+
+
+def _is_agy_log_ready(content):
+    return (
+        all(marker in content for marker in AGY_READY_MARKERS)
+        and content.count(AGY_REFRESH_START_MARKER)
+        <= content.count(AGY_REFRESH_DONE_MARKER)
+    )
+
+
+def _start_agy_ready_watcher(
+    proc,
+    sid,
+    log_path,
+    clean_prompt,
+    inject_fn,
+    *,
+    settle,
+    ready_timeout,
+    sleep,
+    monotonic,
+    should_abort=None,
+    require_ready=False,
+):
+    """Start daemon thread watching `agy --log-file` and injecting `clean_prompt` once ready."""
+
+    def _read_log():
+        try:
+            return log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def _aborted():
+        return proc.poll() is not None or (should_abort is not None and should_abort())
+
+    def _inject_when_ready():
+        started = monotonic()
+        saw_ready = False
+        while monotonic() - started < ready_timeout and not _aborted():
+            content = _read_log()
+            if AGY_USER_INPUT_MARKER in content:
+                return
+            if all(marker in content for marker in AGY_READY_MARKERS):
+                saw_ready = True
+                break
+            sleep(min(0.25 if should_abort is None else 0.05, max(0.01, ready_timeout - (monotonic() - started))))
+        if _aborted():
+            return
+        if AGY_USER_INPUT_MARKER in _read_log():
+            return
+        if require_ready and not saw_ready:
+            return
+        if saw_ready:
+            # Wait briefly for any follow-up Mendel refresh (e.g., AICode routing
+            # switch firing ~50–150ms after the first refresh) to start and complete.
+            quiet_end = monotonic() + 0.35
+            while monotonic() < quiet_end and not _aborted():
+                content = _read_log()
+                if AGY_USER_INPUT_MARKER in content:
+                    return
+                if content.count(AGY_REFRESH_START_MARKER) > content.count(
+                    AGY_REFRESH_DONE_MARKER
+                ):
+                    break
+                sleep(min(0.05, max(0.01, quiet_end - monotonic())))
+            while monotonic() - started < ready_timeout and not _aborted():
+                content = _read_log()
+                if AGY_USER_INPUT_MARKER in content:
+                    return
+                if content.count(AGY_REFRESH_START_MARKER) <= content.count(
+                    AGY_REFRESH_DONE_MARKER
+                ):
+                    break
+                sleep(min(0.25 if should_abort is None else 0.05, max(0.01, ready_timeout - (monotonic() - started))))
+        content = _read_log()
+        if _aborted() or AGY_USER_INPUT_MARKER in content:
+            return
+        if require_ready and not _is_agy_log_ready(content):
+            return
+        if saw_ready and settle > 0:
+            settle_end = monotonic() + settle
+            while monotonic() < settle_end and not _aborted():
+                if AGY_USER_INPUT_MARKER in _read_log():
+                    return
+                sleep(min(0.05, max(0.01, settle_end - monotonic())))
+        content = _read_log()
+        if _aborted() or AGY_USER_INPUT_MARKER in content:
+            return
+        if require_ready and not _is_agy_log_ready(content):
+            return
+        ok, _, _ = inject_fn(clean_prompt)
+        if ok and not _aborted():
+            if should_abort is None and not require_ready:
+                sleep(0.3)
+                if proc.poll() is None and AGY_USER_INPUT_MARKER not in _read_log():
+                    inject_fn("\r")
+            else:
+                cr_end = monotonic() + 0.3
+                while monotonic() < cr_end and not _aborted():
+                    if AGY_USER_INPUT_MARKER in _read_log():
+                        return
+                    sleep(min(0.05, max(0.01, cr_end - monotonic())))
+                final_content = _read_log()
+                if (
+                    not _aborted()
+                    and AGY_USER_INPUT_MARKER not in final_content
+                    and (not require_ready or _is_agy_log_ready(final_content))
+                ):
+                    inject_fn("\r")
+
+    watcher = threading.Thread(
+        target=_inject_when_ready,
+        name=f"nt-agy-inject-{sid[:8]}",
+        daemon=True,
+    )
+    watcher.start()
+    return watcher
+
+
+def _run_posix_pty_delayed_resume(
+    cmd,
+    sid,
+    log_path,
+    clean_prompt,
+    *,
+    settle,
+    ready_timeout,
+    sleep,
+    monotonic,
+    stdin_fd,
+    stdout_fd,
+):
+    """Run `agy` inside a POSIX PTY (`pty.fork()`) and inject `clean_prompt` once ready."""
+    import pty
+    import select
+    import termios
+    import tty
+
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    old_tty = None
+    raw_enabled = False
+    old_winch = None
+    installed_winch = False
+    master_fd = None
+    watcher = None
+    child = None
+    closed = [False]
+    user_took_over = [False]
+    partial_reply = [False]
+    winch_pending = [False]
+    inject_queue = deque()
+    inject_lock = threading.Lock()
+
+    try:
+        try:
+            old_tty = termios.tcgetattr(stdin_fd)
+        except (termios.error, OSError):
+            old_tty = None
+
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            try:
+                os.close(wake_r)
+                os.close(wake_w)
+            except OSError:
+                pass
+            try:
+                os.execvp(cmd[0], cmd)
+            except OSError as exc:
+                try:
+                    os.write(2, f"native-team resume-launch: {exc}\n".encode("utf-8", errors="replace"))
+                except OSError:
+                    pass
+                os._exit(127)
+
+        child = _PtyChildHandle(pid)
+        _sync_pty_winsize(stdout_fd, stdin_fd, master_fd)
+        os.set_blocking(master_fd, False)
+
+        if old_tty is not None:
+            tty.setraw(stdin_fd)
+            raw_enabled = True
+
+        if (
+            hasattr(signal, "SIGWINCH")
+            and threading.current_thread() is threading.main_thread()
+        ):
+
+            def _on_winch(_signum, _frame):
+                winch_pending[0] = True
+                try:
+                    os.write(wake_w, b"W")
+                except OSError:
+                    pass
+
+            old_winch = signal.getsignal(signal.SIGWINCH)
+            signal.signal(signal.SIGWINCH, _on_winch)
+            installed_winch = True
+
+        def _should_abort():
+            with inject_lock:
+                return closed[0] or user_took_over[0]
+
+        def _pty_inject(text_str):
+            if not text_str:
+                return (True, 0, 0)
+            data = text_str.encode("utf-8")
+            with inject_lock:
+                if closed[0] or user_took_over[0] or partial_reply[0]:
+                    # Ambiguous/unresolved partial escape sequence at send time -> cancel safely.
+                    if partial_reply[0]:
+                        user_took_over[0] = True
+                        inject_queue.clear()
+                    return (False, 0, 0)
+                inject_queue.append(data)
+            try:
+                os.write(wake_w, b"I")
+            except OSError:
+                return (False, 0, 0)
+            return (True, 0, len(data))
+
+        if clean_prompt:
+            watcher = _start_agy_ready_watcher(
+                child,
+                sid,
+                log_path,
+                clean_prompt,
+                _pty_inject,
+                settle=settle,
+                ready_timeout=ready_timeout,
+                sleep=sleep,
+                monotonic=monotonic,
+                should_abort=_should_abort,
+                require_ready=True,
+            )
+
+        user_pending = bytearray()
+        auto_pending = bytearray()
+        classifier = _TerminalInputClassifier()
+        watch_stdin = True
+        while True:
+            rlist = [master_fd, wake_r]
+            if watch_stdin:
+                rlist.append(stdin_fd)
+            wlist = [master_fd] if (user_pending or auto_pending) else []
+            try:
+                readable, writable, _ = select.select(rlist, wlist, [], 0.2)
+            except (InterruptedError, KeyboardInterrupt):
+                continue
+            except (OSError, ValueError):
+                break
+
+            # Process real stdin FIRST so user keystrokes or unresolved escape prefixes
+            # preempt and cancel any queued auto input without delaying forwarded stdin.
+            if watch_stdin and stdin_fd in readable:
+                try:
+                    data = os.read(stdin_fd, 4096)
+                except BlockingIOError:
+                    data = None
+                except OSError:
+                    watch_stdin = False
+                    data = b""
+                if data == b"":
+                    watch_stdin = False
+                elif data:
+                    user_pending.extend(data)
+                    kind = classifier.classify(data)
+                    if kind == "user":
+                        with inject_lock:
+                            user_took_over[0] = True
+                            partial_reply[0] = False
+                            inject_queue.clear()
+                        auto_pending.clear()
+                    elif kind == "pending":
+                        with inject_lock:
+                            partial_reply[0] = True
+                            if auto_pending or inject_queue:
+                                # Block/cancel any already-queued auto input (including CR)
+                                # so it can never splice into or submit a partial sequence.
+                                user_took_over[0] = True
+                                inject_queue.clear()
+                        if auto_pending:
+                            auto_pending.clear()
+                    else:
+                        with inject_lock:
+                            partial_reply[0] = False
+
+            if wake_r in readable:
+                while True:
+                    try:
+                        if not os.read(wake_r, 256):
+                            break
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                if winch_pending[0]:
+                    winch_pending[0] = False
+                    _sync_pty_winsize(stdout_fd, stdin_fd, master_fd)
+                with inject_lock:
+                    if user_took_over[0] or partial_reply[0]:
+                        if partial_reply[0] and inject_queue:
+                            user_took_over[0] = True
+                        inject_queue.clear()
+                        auto_pending.clear()
+                    else:
+                        while inject_queue:
+                            auto_pending.extend(inject_queue.popleft())
+
+            if master_fd in writable:
+                if user_pending:
+                    try:
+                        wrote = os.write(master_fd, bytes(user_pending[:256]))
+                        if wrote > 0:
+                            del user_pending[:wrote]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        user_pending.clear()
+                elif auto_pending:
+                    with inject_lock:
+                        aborted = user_took_over[0] or partial_reply[0]
+                        if partial_reply[0]:
+                            user_took_over[0] = True
+                            inject_queue.clear()
+                    if aborted:
+                        auto_pending.clear()
+                    else:
+                        try:
+                            wrote = os.write(master_fd, bytes(auto_pending[:256]))
+                            if wrote > 0:
+                                del auto_pending[:wrote]
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            auto_pending.clear()
+
+            if master_fd in readable:
+                try:
+                    data = os.read(master_fd, 4096)
+                except BlockingIOError:
+                    data = None
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    break
+                if data == b"":
+                    break
+                if data:
+                    _write_all_fd(stdout_fd, data)
+
+            if child.poll() is not None:
+                # Drain any trailing buffered bytes from the child, then exit even if
+                # a detached grandchild (such as a daemon wait) inherited the slave fd.
+                while True:
+                    try:
+                        rem_r, _, _ = select.select([master_fd], [], [], 0.05)
+                    except (InterruptedError, OSError, ValueError):
+                        break
+                    if master_fd not in rem_r:
+                        break
+                    try:
+                        tail = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not tail:
+                        break
+                    _write_all_fd(stdout_fd, tail)
+                break
+    finally:
+        with inject_lock:
+            closed[0] = True
+            inject_queue.clear()
+        if installed_winch:
+            try:
+                signal.signal(signal.SIGWINCH, old_winch)
+            except (OSError, ValueError):
+                pass
+        if raw_enabled and old_tty is not None:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
+            except (termios.error, OSError):
+                pass
+        if watcher is not None:
+            watcher.join(timeout=1.0)
+        for fd in (master_fd, wake_r, wake_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    return child.wait() if child is not None else 1
+
+
+def _resolve_posix_pty_fds(pty_fds):
+    if pty_fds is not None:
+        return pty_fds
+    try:
+        in_fd = sys.stdin.fileno()
+        out_fd = sys.stdout.fileno()
+    except (AttributeError, io.UnsupportedOperation, ValueError, OSError):
+        return None
+    if os.isatty(in_fd) and os.isatty(out_fd):
+        return (in_fd, out_fd)
+    return None
+
+
 def run_agy_delayed_resume(
     agy_bin,
     session_id,
@@ -999,14 +1806,15 @@ def run_agy_delayed_resume(
     monotonic=time.monotonic,
     temp_dir=None,
     out=None,
+    pty_fds=None,
 ):
     """Launch `agy --resume <session_id>` without `-i` and inject `prompt` after experiments load.
 
     Upstream `agy --resume -i` fires HandleUserInput ~0.2s after launch with a hardcoded 3s
     timeout on Mendel experiments refresh; on connections >3s, lazy MCP (`call_mcp_tool`) and
     sandbox flags (`BypassSandbox`) fail to attach. Watching `--log-file` until experiments
-    refresh and then injecting into the real Windows console (`CONIN$`) preserves full native
-    TUI behavior while ensuring MCP and sandbox tools are ready.
+    refresh and then injecting into the real console (`CONIN$` on Windows, `pty.fork()` PTY on
+    Linux/macOS) preserves native TUI behavior while ensuring MCP and sandbox tools are ready.
     """
     sid = valid_session_id(session_id)
     if not sid:
@@ -1046,17 +1854,51 @@ def run_agy_delayed_resume(
         model_flags.extend(["--effort", clean_effort])
 
     if writer is None and os.name != "nt":
-        fallback_cmd = [str(agy_bin), "--resume", sid, *model_flags]
+        resolved_pty = (
+            _resolve_posix_pty_fds(pty_fds) if popen is subprocess.Popen else None
+        )
+        if resolved_pty is None:
+            fallback_cmd = [str(agy_bin), "--resume", sid, *model_flags]
+            if extra_args:
+                fallback_cmd.extend(extra_args)
+            if clean_prompt:
+                fallback_cmd.extend(["-i", clean_prompt])
+            proc = popen(fallback_cmd)
+            while True:
+                try:
+                    return proc.wait()
+                except KeyboardInterrupt:
+                    continue
+
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="nt-agy-resume-",
+            suffix=".log",
+            dir=temp_dir,
+            delete=False,
+        )
+        log_path = Path(tmp.name)
+        tmp.close()
+        cmd = [str(agy_bin), "--resume", sid, *model_flags, "--log-file", str(log_path)]
         if extra_args:
-            fallback_cmd.extend(extra_args)
-        if clean_prompt:
-            fallback_cmd.extend(["-i", clean_prompt])
-        proc = popen(fallback_cmd)
-        while True:
+            cmd.extend(extra_args)
+        try:
+            return _run_posix_pty_delayed_resume(
+                cmd,
+                sid,
+                log_path,
+                clean_prompt,
+                settle=settle,
+                ready_timeout=ready_timeout,
+                sleep=sleep,
+                monotonic=monotonic,
+                stdin_fd=resolved_pty[0],
+                stdout_fd=resolved_pty[1],
+            )
+        finally:
             try:
-                return proc.wait()
-            except KeyboardInterrupt:
-                continue
+                log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     inject_fn = win_write_console_input if writer is None else writer
     tmp = tempfile.NamedTemporaryFile(
@@ -1076,72 +1918,17 @@ def run_agy_delayed_resume(
     try:
         proc = popen(cmd)
         if clean_prompt:
-
-            def _read_log():
-                try:
-                    return log_path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    return ""
-
-            def _inject_when_ready():
-                started = monotonic()
-                saw_ready = False
-                while monotonic() - started < ready_timeout and proc.poll() is None:
-                    content = _read_log()
-                    if AGY_USER_INPUT_MARKER in content:
-                        return
-                    if all(marker in content for marker in AGY_READY_MARKERS):
-                        saw_ready = True
-                        break
-                    sleep(0.25)
-                if proc.poll() is not None:
-                    return
-                if AGY_USER_INPUT_MARKER in _read_log():
-                    return
-                if saw_ready:
-                    # Wait briefly for any follow-up Mendel refresh (e.g., AICode routing
-                    # switch firing ~50–150ms after the first refresh) to start and complete.
-                    quiet_end = monotonic() + 0.35
-                    while monotonic() < quiet_end and proc.poll() is None:
-                        content = _read_log()
-                        if AGY_USER_INPUT_MARKER in content:
-                            return
-                        if content.count(AGY_REFRESH_START_MARKER) > content.count(
-                            AGY_REFRESH_DONE_MARKER
-                        ):
-                            break
-                        sleep(min(0.1, max(0.01, quiet_end - monotonic())))
-                    while monotonic() - started < ready_timeout and proc.poll() is None:
-                        content = _read_log()
-                        if AGY_USER_INPUT_MARKER in content:
-                            return
-                        if content.count(AGY_REFRESH_START_MARKER) <= content.count(
-                            AGY_REFRESH_DONE_MARKER
-                        ):
-                            break
-                        sleep(0.25)
-                if proc.poll() is not None or AGY_USER_INPUT_MARKER in _read_log():
-                    return
-                if saw_ready and settle > 0:
-                    settle_end = monotonic() + settle
-                    while monotonic() < settle_end and proc.poll() is None:
-                        if AGY_USER_INPUT_MARKER in _read_log():
-                            return
-                        sleep(min(0.2, max(0.01, settle_end - monotonic())))
-                if proc.poll() is not None or AGY_USER_INPUT_MARKER in _read_log():
-                    return
-                ok, _, _ = inject_fn(clean_prompt)
-                if ok and proc.poll() is None:
-                    sleep(0.3)
-                    if proc.poll() is None:
-                        inject_fn("\r")
-
-            watcher = threading.Thread(
-                target=_inject_when_ready,
-                name=f"nt-agy-inject-{sid[:8]}",
-                daemon=True,
+            watcher = _start_agy_ready_watcher(
+                proc,
+                sid,
+                log_path,
+                clean_prompt,
+                inject_fn,
+                settle=settle,
+                ready_timeout=ready_timeout,
+                sleep=sleep,
+                monotonic=monotonic,
             )
-            watcher.start()
 
         while True:
             try:
@@ -1174,6 +1961,8 @@ def build_member_launch_plan(
     codex_mode="auto",
     codex_desktop=None,
     windows=None,
+    platform=None,
+    posix_terminal=None,
     bins=None,
     wt_bin=None,
     stagger_seconds=0.0,
@@ -1187,7 +1976,16 @@ def build_member_launch_plan(
         raise TeamError(f"Unsupported window mode: {window_mode}")
     if codex_mode not in CODEX_MODES:
         raise TeamError(f"Unsupported codex mode: {codex_mode}")
-    windows = (os.name == "nt") if windows is None else windows
+    if platform is None:
+        if windows is True:
+            plat = "win32"
+        elif windows is False:
+            plat = "linux" if sys.platform == "win32" else sys.platform
+        else:
+            plat = sys.platform
+    else:
+        plat = platform
+    windows = (plat == "win32") if windows is None else bool(windows)
     provider = member["provider"]
     alias = member["alias"]
     project = member["project"]
@@ -1195,11 +1993,10 @@ def build_member_launch_plan(
     session_id = member.get("session_id")
     binary = (bins or {}).get(provider) or find_provider_binary(provider)
     prompt = reconnect_prompt(provider, project, alias, windows=windows)
-    wt_window = (
-        wt_window_target(team_name, team_id=team_id, project=project, window_mode=window_mode)
-        if windows
-        else None
+    target_window = wt_window_target(
+        team_name, team_id=team_id, project=project, window_mode=window_mode
     )
+    wt_window = target_window if windows else None
     deep_link = None
 
     has_model_override = bool(model_override and str(model_override).strip())
@@ -1264,12 +2061,11 @@ def build_member_launch_plan(
     else:
         raise TeamError(f"Unsupported provider: {provider}")
 
+    use_delayed_agy = provider == "agy" and bool(session_id)
     stagger_val = (
-        max(0.0, float(stagger_seconds or 0.0))
-        if (windows and provider == "agy" and session_id)
-        else 0.0
+        max(0.0, float(stagger_seconds or 0.0)) if use_delayed_agy else 0.0
     )
-    if windows and provider == "agy" and session_id:
+    if use_delayed_agy:
         exec_argv = [
             str(python_bin or sys.executable),
             "-m",
@@ -1298,7 +2094,7 @@ def build_member_launch_plan(
         + (f" · session {session_id}" if session_id else " · UUID 未关联（请在 CLI 内选择原会话后粘贴下方重连指令）")
         + (f" · model {model_tag}" if model_tag else ""),
     ]
-    if windows and provider == "agy" and session_id:
+    if use_delayed_agy:
         banner.append("等待 agy 登录与 MCP/实验配置就绪后将自动注入重连指令，请勿急于手动输入。")
     if not session_id:
         banner.append(f"重连指令: {prompt}")
@@ -1309,7 +2105,7 @@ def build_member_launch_plan(
         if session_id and STRICT_UUID_RE.fullmatch(session_id):
             deep_link = f"codex://threads/{session_id}"
             launcher = "codex_desktop"
-            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            opener = "open" if plat == "darwin" else "xdg-open"
             launch_argv = [deep_link] if windows else [opener, deep_link]
             copyable = (
                 f"Start-Process {_ps_single_quote(deep_link)}"
@@ -1357,23 +2153,109 @@ def build_member_launch_plan(
         )
     else:
         encoded = None
-        copyable = f"cd {shlex.quote(checkout)} && {shlex.join(cli_argv)}"
-        if os.environ.get("TMUX") and shutil.which("tmux"):
+        copyable = f"cd {shlex.quote(checkout)} && {shlex.join(exec_argv)}"
+        term = (
+            detect_posix_terminal(platform=plat)
+            if posix_terminal is None
+            else dict(posix_terminal)
+        )
+        t_launcher = term.get("launcher") or "shell"
+        t_bin = term.get("binary")
+        if t_launcher == "iterm2" and t_bin:
+            launcher = "iterm2"
+            wt_window = target_window
+            inner = posix_shell_script(checkout, tab_title, banner, exec_argv, stay_open=False)
+            cmd_text = f"/bin/sh -c {shlex.quote(inner)}"
+            win_arg = "current" if window_mode == "current" else "team"
+            launch_argv = [t_bin, "-", win_arg, tab_title, cmd_text]
+        elif t_launcher == "macos_terminal" and t_bin:
+            launcher = "macos_terminal"
+            wt_window = None
+            inner = posix_shell_script(checkout, tab_title, banner, exec_argv, stay_open=False)
+            cmd_text = f"/bin/sh -c {shlex.quote(inner)}"
+            launch_argv = [t_bin, "-", tab_title, cmd_text]
+        elif t_launcher == "gnome_terminal" and t_bin:
+            launcher = "gnome_terminal"
+            wt_window = target_window
+            script = posix_shell_script(checkout, tab_title, banner, exec_argv, stay_open=True)
+            if window_mode == "current":
+                launch_argv = [
+                    t_bin,
+                    "--tab",
+                    "--title",
+                    tab_title,
+                    "--working-directory",
+                    checkout,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    script,
+                ]
+            else:
+                launch_argv = [
+                    t_bin,
+                    "--window",
+                    f"--role={wt_window}",
+                    "--title",
+                    tab_title,
+                    "--working-directory",
+                    checkout,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    script,
+                ]
+        elif t_launcher == "tmux" and t_bin:
             launcher = "tmux"
+            wt_window = None
+            script = posix_shell_script(checkout, tab_title, banner, exec_argv, stay_open=True)
             launch_argv = [
-                "tmux",
+                t_bin,
                 "new-window",
                 "-n",
                 alias,
                 "-c",
                 checkout,
-                shlex.join(cli_argv),
+                "--",
+                "/bin/sh",
+                "-c",
+                script,
+            ]
+        elif t_launcher == "tmux_session" and t_bin:
+            launcher = "tmux_session"
+            wt_window = (
+                wt_window_target(
+                    team_name, team_id=team_id, project=project, window_mode="team"
+                )
+                if window_mode == "team"
+                else "nt-resume"
+            )
+            script = posix_shell_script(checkout, tab_title, banner, exec_argv, stay_open=True)
+            launch_argv = [
+                t_bin,
+                "new-session",
+                "-d",
+                "-s",
+                wt_window,
+                "-n",
+                alias,
+                "-c",
+                checkout,
+                "--",
+                "/bin/sh",
+                "-c",
+                script,
             ]
         else:
             launcher = "shell"
-            launch_argv = cli_argv
+            wt_window = None
+            launch_argv = exec_argv
 
-    return {
+    checkout_missing = (
+        launcher != "codex_desktop"
+        and (not checkout or not Path(checkout).is_dir())
+    )
+    plan = {
         "member_id": member["member_id"],
         "alias": alias,
         "provider": provider,
@@ -1381,6 +2263,7 @@ def build_member_launch_plan(
         "team_id": team_id,
         "project": project,
         "checkout": checkout,
+        "checkout_missing": checkout_missing,
         "session_id": session_id,
         "session_source": member.get("session_source"),
         "model": effective_model,
@@ -1397,6 +2280,9 @@ def build_member_launch_plan(
         "encoded_command": encoded,
         "copyable": copyable,
     }
+    if checkout_missing:
+        plan["error"] = f"Missing checkout directory: {checkout or '(empty)'}"
+    return plan
 
 
 def build_launch_plans(
@@ -1406,6 +2292,8 @@ def build_launch_plans(
     codex_mode="auto",
     codex_desktop=None,
     windows=None,
+    platform=None,
+    posix_terminal=None,
     bins=None,
     wt_bin=None,
     stagger_step=AGY_STAGGER_SECONDS,
@@ -1414,13 +2302,27 @@ def build_launch_plans(
     model_override=None,
     effort_override=None,
 ):
-    """Build launch plans for a batch of `(team_dict, member_dict)` pairs with Windows AGY stagger."""
-    use_windows = (os.name == "nt") if windows is None else windows
+    """Build launch plans for a batch of `(team_dict, member_dict)` pairs with AGY stagger."""
+    if platform is None:
+        if windows is True:
+            plat = "win32"
+        elif windows is False:
+            plat = "linux" if sys.platform == "win32" else sys.platform
+        else:
+            plat = sys.platform
+    else:
+        plat = platform
+    use_windows = (plat == "win32") if windows is None else bool(windows)
+    resolved_posix = (
+        None
+        if use_windows
+        else (detect_posix_terminal(platform=plat) if posix_terminal is None else dict(posix_terminal))
+    )
     agy_idx = 0
     plans = []
     for team, member in team_member_pairs:
         stagger = 0.0
-        if use_windows and member.get("provider") == "agy" and member.get("session_id"):
+        if member.get("provider") == "agy" and member.get("session_id"):
             stagger = round(agy_idx * float(stagger_step), 3)
             agy_idx += 1
         plans.append(
@@ -1432,6 +2334,8 @@ def build_launch_plans(
                 codex_mode=codex_mode,
                 codex_desktop=codex_desktop,
                 windows=use_windows,
+                platform=plat,
+                posix_terminal=resolved_posix,
                 bins=bins,
                 wt_bin=wt_bin,
                 stagger_seconds=stagger,
@@ -1480,6 +2384,15 @@ def ensure_monitor_running(state, *, codex_bin=None, dry_run=False, popen=subpro
     return {"already_running": False, "started": True, "running": False, "command": cmd}
 
 
+def _missing_checkout_error(plan):
+    if plan.get("launcher") == "codex_desktop":
+        return None
+    checkout = plan.get("checkout") or ""
+    if not checkout or not Path(checkout).is_dir():
+        return f"Missing checkout directory: {checkout or '(empty)'}"
+    return None
+
+
 def execute_launch_plans(
     plans,
     *,
@@ -1489,16 +2402,25 @@ def execute_launch_plans(
     run=subprocess.run,
     open_url=None,
 ):
-    """Spawn or print each member's launch plan, batching per-team `wt.exe` tabs atomically."""
+    """Spawn or print each member's launch plan, batching per-team windows/tabs atomically."""
     results = []
     if dry_run:
         for plan in plans:
-            results.append({**plan, "launched": False, "mode": "dry_run"})
+            err = _missing_checkout_error(plan)
+            if err:
+                results.append(
+                    {**plan, "launched": False, "mode": "missing_checkout", "error": err}
+                )
+            else:
+                results.append({**plan, "launched": False, "mode": "dry_run"})
         return results
 
     if in_place and len(plans) == 1 and plans[0]["launcher"] not in {"codex_desktop", "codex_app"}:
         plan = plans[0]
-        cwd = plan["checkout"] if Path(plan["checkout"]).is_dir() else None
+        err = _missing_checkout_error(plan)
+        if err:
+            return [{**plan, "launched": False, "mode": "missing_checkout", "error": err}]
+        cwd = plan["checkout"]
         completed = run(plan.get("exec_argv") or plan["cli_argv"], cwd=cwd, check=False)
         results.append(
             {
@@ -1513,16 +2435,45 @@ def execute_launch_plans(
     if open_url is None and hasattr(os, "startfile"):
         open_url = os.startfile
 
-    # Pre-group Windows Terminal plans by (wt_bin, wt_window) so all tabs of one team open in
-    # a single atomic `wt.exe -w <window> new-tab ... ; new-tab ...` call without IPC races.
+    # Pre-group batchable terminal plans by team window so all tabs of one team open together.
+    # Plans with missing checkout directories fail closed and never enter any launcher batch.
     wt_groups = {}
+    iterm2_groups = {}
+    mac_term_groups = {}
+    gt_groups = {}
     for plan in plans:
+        if _missing_checkout_error(plan):
+            continue
         if plan["launcher"] == "wt" and len(plan["launch_argv"]) >= 4:
             gkey = (plan["launch_argv"][0], plan["launch_argv"][2])
             wt_groups.setdefault(gkey, []).append(plan)
+        elif plan["launcher"] == "iterm2" and len(plan["launch_argv"]) >= 5:
+            gkey = (plan["launch_argv"][0], plan.get("wt_window") or plan["launch_argv"][2])
+            iterm2_groups.setdefault(gkey, []).append(plan)
+        elif plan["launcher"] == "macos_terminal" and len(plan["launch_argv"]) >= 4:
+            gkey = plan["launch_argv"][0]
+            mac_term_groups.setdefault(gkey, []).append(plan)
+        elif (
+            plan["launcher"] == "gnome_terminal"
+            and plan.get("wt_window")
+            and plan["wt_window"] != "0"
+        ):
+            gkey = (plan["launch_argv"][0], plan["wt_window"])
+            gt_groups.setdefault(gkey, []).append(plan)
     launched_wt_groups = set()
+    iterm2_status = {}
+    mac_term_status = {}
+    gt_group_results = {}
+    tmux_session_exists = {}
+    tmux_session_error = {}
 
     for plan in plans:
+        err = _missing_checkout_error(plan)
+        if err:
+            results.append(
+                {**plan, "launched": False, "mode": "missing_checkout", "error": err}
+            )
+            continue
         launcher = plan["launcher"]
         cwd = plan["checkout"] if Path(plan["checkout"]).is_dir() else None
         if launcher == "wt":
@@ -1540,6 +2491,222 @@ def execute_launch_plans(
                 )
                 popen(combined, cwd=first_cwd)
             results.append({**plan, "launched": True, "mode": "wt_tab"})
+        elif launcher == "iterm2":
+            gkey = (plan["launch_argv"][0], plan.get("wt_window") or plan["launch_argv"][2])
+            if gkey not in iterm2_status:
+                group = iterm2_groups[gkey]
+                win_arg = group[0]["launch_argv"][2]
+                combined = [gkey[0], "-", win_arg]
+                for g_plan in group:
+                    combined.extend(g_plan["launch_argv"][3:])
+                try:
+                    completed = run(
+                        combined,
+                        input=iterm2_applescript(),
+                        text=True,
+                        encoding="utf-8",
+                        capture_output=True,
+                        check=False,
+                    )
+                    rc = getattr(completed, "returncode", 0)
+                    if rc == 0:
+                        iterm2_status[gkey] = (True, "")
+                    else:
+                        err = (
+                            getattr(completed, "stderr", "")
+                            or getattr(completed, "stdout", "")
+                            or f"osascript exited with code {rc}"
+                        ).strip()
+                        iterm2_status[gkey] = (False, err)
+                except OSError as exc:
+                    iterm2_status[gkey] = (False, str(exc))
+            ok, err = iterm2_status[gkey]
+            if ok:
+                results.append({**plan, "launched": True, "mode": "iterm2_tab"})
+            else:
+                results.append(
+                    {**plan, "launched": False, "mode": "manual_command", "error": err}
+                )
+        elif launcher == "macos_terminal":
+            gkey = plan["launch_argv"][0]
+            if gkey not in mac_term_status:
+                group = mac_term_groups[gkey]
+                combined = [gkey, "-"]
+                for g_plan in group:
+                    combined.extend(g_plan["launch_argv"][2:])
+                try:
+                    completed = run(
+                        combined,
+                        input=macos_terminal_applescript(),
+                        text=True,
+                        encoding="utf-8",
+                        capture_output=True,
+                        check=False,
+                    )
+                    rc = getattr(completed, "returncode", 0)
+                    if rc == 0:
+                        mac_term_status[gkey] = (True, "")
+                    else:
+                        err = (
+                            getattr(completed, "stderr", "")
+                            or getattr(completed, "stdout", "")
+                            or f"osascript exited with code {rc}"
+                        ).strip()
+                        mac_term_status[gkey] = (False, err)
+                except OSError as exc:
+                    mac_term_status[gkey] = (False, str(exc))
+            ok, err = mac_term_status[gkey]
+            if ok:
+                results.append({**plan, "launched": True, "mode": "macos_terminal_window"})
+            else:
+                results.append(
+                    {**plan, "launched": False, "mode": "manual_command", "error": err}
+                )
+        elif launcher == "gnome_terminal":
+            wt_win = plan.get("wt_window")
+            if wt_win and wt_win != "0":
+                gkey = (plan["launch_argv"][0], wt_win)
+                if id(plan) not in gt_group_results:
+                    opened_win = False
+                    for g_plan in gt_groups[gkey]:
+                        g_cwd = (
+                            g_plan["checkout"]
+                            if Path(g_plan["checkout"]).is_dir()
+                            else None
+                        )
+                        cmd = list(g_plan["launch_argv"])
+                        if opened_win and len(cmd) >= 4 and cmd[1] == "--window":
+                            cmd = [cmd[0], "--tab", *cmd[3:]]
+                        try:
+                            proc = popen(cmd, cwd=g_cwd)
+                            rc = 0
+                            if proc is not None and hasattr(proc, "wait"):
+                                try:
+                                    rc = proc.wait(timeout=3.0)
+                                except subprocess.TimeoutExpired:
+                                    rc = 0
+                            if rc not in (None, 0):
+                                gt_group_results[id(g_plan)] = {
+                                    **g_plan,
+                                    "launched": False,
+                                    "mode": "manual_command",
+                                    "error": f"gnome-terminal exited with code {rc}",
+                                }
+                            else:
+                                opened_win = True
+                                gt_group_results[id(g_plan)] = {
+                                    **g_plan,
+                                    "launched": True,
+                                    "mode": "gnome_terminal_tab",
+                                }
+                        except OSError as exc:
+                            gt_group_results[id(g_plan)] = {
+                                **g_plan,
+                                "launched": False,
+                                "mode": "manual_command",
+                                "error": str(exc),
+                            }
+                results.append(gt_group_results[id(plan)])
+            else:
+                try:
+                    proc = popen(list(plan["launch_argv"]), cwd=cwd)
+                    rc = 0
+                    if proc is not None and hasattr(proc, "wait"):
+                        try:
+                            rc = proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            rc = 0
+                    if rc not in (None, 0):
+                        results.append(
+                            {
+                                **plan,
+                                "launched": False,
+                                "mode": "manual_command",
+                                "error": f"gnome-terminal exited with code {rc}",
+                            }
+                        )
+                    else:
+                        results.append({**plan, "launched": True, "mode": "gnome_terminal_tab"})
+                except OSError as exc:
+                    results.append(
+                        {**plan, "launched": False, "mode": "manual_command", "error": str(exc)}
+                    )
+        elif launcher == "tmux_session":
+            tmux_bin = plan["launch_argv"][0]
+            sess = plan.get("wt_window") or "nt-resume"
+            gkey = (tmux_bin, sess)
+            if gkey not in tmux_session_exists and gkey not in tmux_session_error:
+                try:
+                    has_res = run(
+                        [tmux_bin, "has-session", "-t", sess],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
+                    tmux_session_exists[gkey] = getattr(has_res, "returncode", 1) == 0
+                except OSError as exc:
+                    tmux_session_error[gkey] = str(exc)
+            if gkey in tmux_session_error:
+                results.append(
+                    {
+                        **plan,
+                        "launched": False,
+                        "mode": "manual_command",
+                        "error": tmux_session_error[gkey],
+                    }
+                )
+                continue
+            if not tmux_session_exists[gkey]:
+                cmd = list(plan["launch_argv"])
+            else:
+                cmd = [
+                    tmux_bin,
+                    "new-window",
+                    "-t",
+                    sess,
+                    "-n",
+                    plan["alias"],
+                    "-c",
+                    plan["checkout"],
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    plan["launch_argv"][-1],
+                ]
+            try:
+                completed = run(
+                    cmd,
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                rc = getattr(completed, "returncode", 0)
+                if rc == 0:
+                    tmux_session_exists[gkey] = True
+                    results.append(
+                        {
+                            **plan,
+                            "launched": True,
+                            "mode": "tmux_session",
+                            "attach_command": f"tmux attach -t {shlex.quote(sess)}",
+                        }
+                    )
+                else:
+                    err = (
+                        getattr(completed, "stderr", "")
+                        or getattr(completed, "stdout", "")
+                        or f"tmux exited with code {rc}"
+                    ).strip()
+                    results.append(
+                        {**plan, "launched": False, "mode": "manual_command", "error": err}
+                    )
+            except OSError as exc:
+                results.append(
+                    {**plan, "launched": False, "mode": "manual_command", "error": str(exc)}
+                )
         elif launcher == "codex_desktop":
             link = plan.get("deep_link") or plan["launch_argv"][-1]
             try:
@@ -1560,10 +2727,31 @@ def execute_launch_plans(
             popen(plan["launch_argv"], cwd=cwd, creationflags=flags)
             results.append({**plan, "launched": True, "mode": "powershell_window"})
         elif launcher == "tmux":
-            popen(plan["launch_argv"], cwd=cwd)
-            results.append({**plan, "launched": True, "mode": "tmux_window"})
+            try:
+                proc = popen(plan["launch_argv"], cwd=cwd)
+                rc = 0
+                if proc is not None and hasattr(proc, "wait"):
+                    try:
+                        rc = proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        rc = 0
+                if rc not in (None, 0):
+                    results.append(
+                        {
+                            **plan,
+                            "launched": False,
+                            "mode": "manual_command",
+                            "error": f"tmux exited with code {rc}",
+                        }
+                    )
+                else:
+                    results.append({**plan, "launched": True, "mode": "tmux_window"})
+            except OSError as exc:
+                results.append(
+                    {**plan, "launched": False, "mode": "manual_command", "error": str(exc)}
+                )
         elif len(plans) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
-            completed = run(plan["cli_argv"], cwd=cwd, check=False)
+            completed = run(plan.get("exec_argv") or plan["cli_argv"], cwd=cwd, check=False)
             results.append(
                 {
                     **plan,
@@ -1680,7 +2868,16 @@ def _clear_screen(out):
     out.flush()
 
 
-def _pick_agy_conversation_tui(state, member, all_bound_ids, *, agy_home=None, read_key=_read_key, out=None):
+def _pick_agy_conversation_tui(
+    state,
+    member,
+    all_bound_ids,
+    *,
+    agy_home=None,
+    inherit_model=True,
+    read_key=_read_key,
+    out=None,
+):
     """Level-3 interactive conversation picker for an `agy` member without a resolved UUID."""
     out = sys.stdout if out is None else out
     convs = list_agy_conversations(agy_home=agy_home, limit=30)
@@ -1742,7 +2939,7 @@ def _pick_agy_conversation_tui(state, member, all_bound_ids, *, agy_home=None, r
                 )
                 member["session_id"] = chosen["id"]
                 member["session_source"] = "bound"
-                if not member.get("model"):
+                if inherit_model and not member.get("model"):
                     tx_model, _ = read_agy_session_model(
                         chosen["id"], agy_home=agy_home
                     )
@@ -1767,6 +2964,7 @@ def run_interactive_tui(
     effort_override=None,
     agy_home=None,
     codex_home=None,
+    claude_home=None,
     read_key=_read_key,
     out=None,
 ):
@@ -1774,7 +2972,12 @@ def run_interactive_tui(
     out = sys.stdout if out is None else out
     _enable_windows_ansi()
     snapshot = inspect_resume(
-        state, project=project, agy_home=agy_home, codex_home=codex_home
+        state,
+        project=project,
+        agy_home=agy_home,
+        codex_home=codex_home,
+        claude_home=claude_home,
+        inherit_model=inherit_model,
     )
     teams = snapshot["teams"]
     if not teams:
@@ -1804,13 +3007,38 @@ def run_interactive_tui(
     auto_monitor = not no_services and not snapshot["monitor"].get("running")
     notice = ""
 
+    def _reload_snapshot(*, preserve_team_id=None):
+        nonlocal snapshot, teams, team_idx, auto_monitor
+        snapshot = inspect_resume(
+            state,
+            project=project,
+            agy_home=agy_home,
+            codex_home=codex_home,
+            claude_home=claude_home,
+            inherit_model=inherit_model,
+        )
+        teams = snapshot["teams"]
+        if not teams:
+            return False
+        if preserve_team_id is not None:
+            found = next((i for i, t in enumerate(teams) if t["id"] == preserve_team_id), None)
+            team_idx = found if found is not None else min(team_idx, len(teams) - 1)
+        else:
+            team_idx = min(team_idx, len(teams) - 1)
+        auto_monitor = not no_services and not snapshot["monitor"].get("running")
+        return True
+
     while True:
         if screen == "teams":
             _clear_screen(out)
             mon_running = snapshot["monitor"].get("running")
             mon_str = "\x1b[32m运行中\x1b[0m" if mon_running else "\x1b[33m未运行 (恢复时将自动启动)\x1b[0m"
             quota_str = "\x1b[32m已启用\x1b[0m" if snapshot["quota_enabled"] else "\x1b[33m未启用\x1b[0m"
-            win_str = "按团队专属窗口" if window_mode == "team" else "并入当前窗口 (-w 0)"
+            win_str = (
+                "按团队专属窗口"
+                if window_mode == "team"
+                else ("并入当前窗口 (-w 0)" if os.name == "nt" else "并入当前窗口")
+            )
             model_policy = (
                 f"强制覆盖: {_format_model_tag(model_override, effort_override or '')}"
                 if model_override
@@ -1845,17 +3073,12 @@ def run_interactive_tui(
             elif key in ("DOWN", "j"):
                 team_idx = (team_idx + 1) % len(teams)
             elif key == "r":
-                snapshot = inspect_resume(
-                    state, project=project, agy_home=agy_home, codex_home=codex_home
-                )
-                teams = snapshot["teams"]
-                if not teams:
+                if not _reload_snapshot():
                     return 0
-                team_idx = min(team_idx, len(teams) - 1)
-                auto_monitor = not no_services and not snapshot["monitor"].get("running")
             elif key == "w":
                 window_mode = "current" if window_mode == "team" else "team"
             elif key == "i":
+                was_inherit = inherit_model
                 if model_override:
                     model_override = None
                     effort_override = None
@@ -1868,6 +3091,9 @@ def run_interactive_tui(
                         if inherit_model
                         else "已关闭模型继承（将沿用各 CLI 全局默认模型）。"
                     )
+                if inherit_model and not was_inherit:
+                    if not _reload_snapshot():
+                        return 0
             elif key == "a":
                 pairs = [
                     (t, m)
@@ -1921,7 +3147,11 @@ def run_interactive_tui(
             elif not no_services:
                 chk_m = "[x]" if auto_monitor else "[ ]"
                 out.write(f"后台 monitor: \x1b[33m{chk_m} 启动时自动补拉后台 monitor (按 m 切换)\x1b[0m\n")
-            win_str = f"按团队专属窗口 ({team.get('wt_window')})" if window_mode == "team" else "并入当前窗口 (-w 0)"
+            win_str = (
+                f"按团队专属窗口 ({team.get('wt_window')})"
+                if window_mode == "team"
+                else ("并入当前窗口 (-w 0)" if os.name == "nt" else "并入当前窗口")
+            )
             model_policy = (
                 f"覆盖: {_format_model_tag(model_override, effort_override or '')}"
                 if model_override
@@ -1981,6 +3211,7 @@ def run_interactive_tui(
             elif key == "c":
                 codex_mode = {"auto": "desktop", "desktop": "cli", "cli": "auto"}[codex_mode]
             elif key == "i":
+                was_inherit = inherit_model
                 if model_override:
                     model_override = None
                     effort_override = None
@@ -1993,6 +3224,9 @@ def run_interactive_tui(
                         if inherit_model
                         else "已关闭模型继承（将沿用各 CLI 全局默认模型）。"
                     )
+                if inherit_model and not was_inherit:
+                    if not _reload_snapshot(preserve_team_id=team["id"]):
+                        return 0
             elif key == "b" and members:
                 cur = members[member_idx]
                 if cur["provider"] == "agy":
@@ -2003,7 +3237,13 @@ def run_interactive_tui(
                         if m.get("session_id")
                     }
                     _pick_agy_conversation_tui(
-                        state, cur, bound_map, agy_home=agy_home, read_key=read_key, out=out
+                        state,
+                        cur,
+                        bound_map,
+                        agy_home=agy_home,
+                        inherit_model=inherit_model,
+                        read_key=read_key,
+                        out=out,
                     )
                 else:
                     notice = f"{cur['provider']} 会话直接使用账本已登记的 native_id ({cur.get('session_id') or '无'})。"
@@ -2031,7 +3271,13 @@ def run_interactive_tui(
                 for m in chosen_members:
                     if m["provider"] == "agy" and not m.get("session_id"):
                         res = _pick_agy_conversation_tui(
-                            state, m, bound_map, agy_home=agy_home, read_key=read_key, out=out
+                            state,
+                            m,
+                            bound_map,
+                            agy_home=agy_home,
+                            inherit_model=inherit_model,
+                            read_key=read_key,
+                            out=out,
                         )
                         if res == "cancel":
                             cancelled = True
@@ -2068,6 +3314,7 @@ def _print_launch_summary(results, *, dry_run=False, out=None):
         return
     header = "Native Team · 预览恢复计划 (--dry-run)" if dry_run else "Native Team · 会话恢复执行结果"
     out.write(header + "\n")
+    attach_cmds = []
     for item in results:
         sid = item["session_id"] or "(未指定 UUID，打开交互界面)"
         mode = item.get("mode", "")
@@ -2077,8 +3324,20 @@ def _print_launch_summary(results, *, dry_run=False, out=None):
         out.write(
             f"  · {item['alias']} [{item['provider']}] -> session={sid} ({mode}{win_tag}{model_tag})\n"
         )
+        if mode == "missing_checkout":
+            out.write(
+                f"    工作目录不存在，已中止启动: {item.get('error') or item.get('checkout')}\n"
+            )
+            continue
+        if item.get("error") and not item.get("launched"):
+            out.write(f"    终端拉起失败，已回退为手动命令: {item['error']}\n")
         if dry_run or not item.get("launched"):
             out.write(f"    命令: {item['copyable']}\n")
+        attach = item.get("attach_command")
+        if attach and attach not in attach_cmds:
+            attach_cmds.append(attach)
+    for attach in attach_cmds:
+        out.write(f"  接入后台 tmux 会话: {attach}\n")
     out.flush()
 
 
@@ -2152,6 +3411,7 @@ def run_resume_cli(
     effort_override=None,
     agy_home=None,
     codex_home=None,
+    claude_home=None,
 ):
     """Entry point for `native-team resume` across interactive TUI and scriptable CLI modes."""
     state_dir = Path(state).expanduser().resolve()
@@ -2188,10 +3448,16 @@ def run_resume_cli(
             effort_override=effort_override,
             agy_home=agy_home,
             codex_home=codex_home,
+            claude_home=claude_home,
         )
 
     snapshot = inspect_resume(
-        state_dir, project=project, agy_home=agy_home, codex_home=codex_home
+        state_dir,
+        project=project,
+        agy_home=agy_home,
+        codex_home=codex_home,
+        claude_home=claude_home,
+        inherit_model=inherit_model,
     )
     teams = snapshot["teams"]
     if team:

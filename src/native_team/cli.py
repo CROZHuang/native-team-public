@@ -280,7 +280,7 @@ def main():
         "--window-mode",
         choices=("team", "current"),
         default="team",
-        help="Windows Terminal grouping: 'team' (default, dedicated window per team) or 'current' (-w 0)",
+        help="Terminal window grouping: 'team' (default, dedicated window/session per team) or 'current'",
     )
     resume.add_argument(
         "--codex-mode",
