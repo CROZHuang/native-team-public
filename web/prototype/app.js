@@ -17,7 +17,7 @@
   const list = (items, className = "detail-list") => `<ul class="${className}">${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`;
   const detailButton = (kind, id, text, className = "text-button") => `<button type="button" class="${className}" data-detail="${esc(kind)}" data-id="${esc(id)}">${esc(text)}</button>`;
   const closed = (item) => ["done", "cancelled"].includes(item.state);
-  const workflow = window.nativeTeamWorkflow({ esc, badge, detailButton, date: source.date, taskStates, decisionStates, closed });
+  const workflow = window.nativeTeamWorkflow({ esc, badge, detailButton, date: source.date, taskStates, decisionStates, closed, quotaless });
   const age = (seconds) => seconds >= 86400 ? t("{0} 天", Math.floor(seconds / 86400)) : seconds >= 3600 ? t("{0} 小时", Math.floor(seconds / 3600)) : seconds >= 60 ? t("{0} 分钟", Math.floor(seconds / 60)) : t("不到 1 分钟");
   const preference = (key, value) => {
     try {
@@ -296,15 +296,24 @@
 
   const providerKey = (provider) => {
     const value = String(provider || "").toLowerCase();
-    return value === "agy" || value === "codex" || value === "claude" ? value : "other";
+    return value === "agy" || value === "codex" || value === "claude" || value === "dsh" ? value : "other";
   };
-  const providerLabel = (provider) => ({ codex: "Codex", claude: "Claude", agy: "agy" }[providerKey(provider)] || String(provider || ""));
+  const providerLabel = (provider) => ({ codex: "Codex", claude: "Claude", agy: "agy", dsh: "DeepSeek Harness" }[providerKey(provider)] || String(provider || ""));
+  // DeepSeek Harness works through an API key and has no weekly limit (owner, 2026-12-15), so it has no
+  // quota source (store.py: subscription "none"). What its member records (a pause, or that it is
+  // conserving) is the member's own note, never a quota state, so it stays out of every quota label,
+  // count and link on this page.
+  function quotaless(member) {
+    return providerKey(member?.provider) === "dsh";
+  }
   function providerAvatar(provider) {
     const key = providerKey(provider);
     const icons = {
       agy: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 2.4C10.55 6.85 13.15 9.45 17.6 10C13.15 10.55 10.55 13.15 10 17.6C9.45 13.15 6.85 10.55 2.4 10C6.85 9.45 9.45 6.85 10 2.4Z" fill="currentColor" stroke="none"/></svg>',
       claude: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 3.2v13.6M3.2 10h13.6M5.2 5.2l9.6 9.6M14.8 5.2l-9.6 9.6" stroke-width="1.85"/></svg>',
       codex: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M4.5 6.5 8.8 10l-4.3 3.5M10.4 13.5h5.1" stroke-width="1.95"/></svg>',
+      // The whale keeps its own two colours (accepted T2 art, whale-avatar.svg).
+      dsh: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M18.2 11.4C18.2 7.4 15.1 5.4 11.4 5.4C8.4 5.4 6.5 7.4 5.7 10.1C4.4 8.2 3.3 7.2 2.1 7.6C1.3 7.9 1.5 9.6 3.1 10.9C1.6 11.9 1.4 13.7 2.4 14.3C3.5 14.9 4.7 13.8 5.9 13.2C7.1 15.1 9.4 16 12.6 16C16.1 16 18.2 14.3 18.2 11.4Z" fill="#7DD3FC" stroke="#0B3B60" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.6 13.5Q12.8 14.1 17.5 12.6C17 14.7 15.2 15.7 12.5 15.7C9.9 15.7 8.4 15 7.6 13.5Z" fill="#FFFFFF" stroke="none"/><path d="M7.6 13.5Q12.8 14.1 17.5 12.6" fill="none" stroke="#0B3B60" stroke-width="0.95" stroke-linecap="round"/><path d="M18.2 11.4C18.2 7.4 15.1 5.4 11.4 5.4C8.4 5.4 6.5 7.4 5.7 10.1C4.4 8.2 3.3 7.2 2.1 7.6C1.3 7.9 1.5 9.6 3.1 10.9C1.6 11.9 1.4 13.7 2.4 14.3C3.5 14.9 4.7 13.8 5.9 13.2C7.1 15.1 9.4 16 12.6 16C16.1 16 18.2 14.3 18.2 11.4Z" fill="none" stroke="#0B3B60" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><circle cx="14.1" cy="9.8" r="1.15" fill="#0B3B60"/></svg>',
     };
     const glyph = icons[key] || esc((String(provider || "?").trim()[0] || "?").toUpperCase());
     return `<span class="avatar avatar-${key}" data-provider="${key}" title="${esc(providerLabel(provider))}">${glyph}</span>`;
@@ -326,6 +335,12 @@
     const quota = member.native_quota;
     const stamp = Number.isFinite(readAt) ? readAt : Date.now() / 1000;
     const policyReset = Number.isFinite(quota?.policy?.resets_at) && quota.policy.resets_at > 0 ? quota.policy.resets_at : null;
+    if (quotaless(member)) {
+      if (value?.resume_due) return { kind: "pause", label: t("已过登记的恢复时间 · 尚未登记恢复") };
+      if (value?.held) return { kind: "pause", label: value.resume_after == null ? t("已暂停 · 恢复时间未知") : t("已暂停 · 登记的恢复时间 {0}", source.date(value.resume_after)) };
+      if (value?.posture === "conserve") return { kind: "conserve", label: t("登记为节省用量 · 必要交接照常通知") };
+      return null;
+    }
     if (value?.held && value.recorded_by === "native quota monitor") {
       return {
         kind: "cooldown",
@@ -415,11 +430,14 @@
     if (!source.live || closed(item)) return "";
     const value = member.availability;
     const alert = memberQuotaAlert(member, item?.read_at);
-    const origin = value?.recorded_by === "native quota monitor" ? t("程序采集的原生额度状态，无需模型上报；到期仍需新的恢复证据。") : t("这是成员或用户登记的信息，不是服务商配额查询；到期不代表额度已恢复。");
+    const origin = quotaless(member) ? t("这是成员或用户登记的信息，不是额度读数；过了登记的时间不代表已经恢复。")
+      : value?.recorded_by === "native quota monitor" ? t("程序采集的原生额度状态，无需模型上报；到期仍需新的恢复证据。") : t("这是成员或用户登记的信息，不是服务商配额查询；到期不代表额度已恢复。");
     const statusBlock = alert
       ? `<p>${esc(alert.label)}</p>${value?.reason ? `<p>${esc(value.recorded_by === "native quota monitor" ? t(value.reason) : value.reason)}</p>` : ""}<p class="view-note">${value?.recorded ? t("记录于 {0} · {1}。", esc(source.date(value.updated)), esc(value.recorded_by)) : ""}${origin}</p>`
-      : `<p class="muted">${t("当前无额度预警，正常协作中。")}</p>`;
-    return `<section><h3>${t("额度预警状态")}</h3>${statusBlock}</section><section><h3>${t("等待情况")}</h3>${waitingLines(member).length ? list(waitingLines(member)) : `<p class="muted">${t("未记录待读取的重要消息或待接手、待评审任务。")}</p>`}<p class="view-note">${t("时长按本页读取时刻计算。任务等待不代表消息尚未读取；刷新可更新记录。")}</p></section>`;
+      // DeepSeek Harness has no quota at all (API key, no weekly limit), so the absence of an
+      // alert must not read as a checked, healthy quota.
+      : `<p class="muted">${quotaless(member) ? t("这个客户端通过 API key 工作，没有周额度，也不提供额度读数；这里只显示成员登记的暂停或节省。") : t("当前无额度预警，正常协作中。")}</p>`;
+    return `<section><h3>${quotaless(member) ? t("成员登记的状态") : t("额度预警状态")}</h3>${statusBlock}</section><section><h3>${t("等待情况")}</h3>${waitingLines(member).length ? list(waitingLines(member)) : `<p class="muted">${t("未记录待读取的重要消息或待接手、待评审任务。")}</p>`}<p class="view-note">${t("时长按本页读取时刻计算。任务等待不代表消息尚未读取；刷新可更新记录。")}</p></section>`;
   }
 
   function taskStatus(task) {
@@ -437,10 +455,15 @@
     if (!source.live) return pending.length ? `<section class="attention-strip"><span class="attention-icon" aria-hidden="true">?</span><div><strong>${t("有 {0} 项需要你判断", pending.length)}</strong><p>${esc(pending[0].title)}</p></div>${detailButton("decision", pending[0].id, t("查看建议"), "outline-button")}</section>` : "";
     const unresolved = (item.decision_counts?.proposed || 0) + (item.decision_counts?.disputed || 0);
     const lines = [];
-    const cooling = item.members.filter((member) => member.state === "active" && member.availability?.held);
-    const warned = item.members.filter((member) => member.state === "active" && !member.availability?.held && memberQuotaAlert(member, item.read_at));
+    const cooling = item.members.filter((member) => member.state === "active" && !quotaless(member) && member.availability?.held);
+    const warned = item.members.filter((member) => member.state === "active" && !quotaless(member) && !member.availability?.held && memberQuotaAlert(member, item.read_at));
+    const recorded = (member, kind) => member.state === "active" && quotaless(member) && memberQuotaAlert(member, item.read_at)?.kind === kind;
+    const paused = item.members.filter((member) => recorded(member, "pause"));
+    const saving = item.members.filter((member) => recorded(member, "conserve"));
     if (!closed(item) && cooling.length) lines.push(`<div><span>${t("{0} 位成员已记录额度冷却；团队工作和上下文保留", cooling.length)}</span>${detailButton("member", cooling[0].id, t("查看额度记录"), "outline-button")}</div>`);
     if (!closed(item) && warned.length) lines.push(`<div><span>${t("{0} 位成员处于额度预警状态；任务与上下文保留", warned.length)}</span>${detailButton("member", warned[0].id, t("查看额度预警"), "outline-button")}</div>`);
+    if (!closed(item) && paused.length) lines.push(`<div><span>${t("{0} 位成员登记了暂停（不是额度记录）；团队工作和上下文保留", paused.length)}</span>${detailButton("member", paused[0].id, t("查看暂停记录"), "outline-button")}</div>`);
+    if (!closed(item) && saving.length) lines.push(`<div><span>${t("{0} 位成员登记为节省用量（不是额度记录）；任务与上下文保留", saving.length)}</span>${detailButton("member", saving[0].id, t("查看登记"), "outline-button")}</div>`);
     if (unresolved) lines.push(`<div><span>${t("全团队有 {0} 项共同决定尚未达成一致{1}", unresolved, pending.length < unresolved ? t("，包括尚未加载的历史记录") : "")}</span><button type="button" class="outline-button" data-go-tab="memory">${t("查看决定")}</button></div>`);
     if (item.attention?.handoff_tasks || item.task_counts?.blocked) lines.push(`<div><span>${t("{0} 项任务待交接，{1} 项受阻", item.attention?.handoff_tasks || 0, item.task_counts?.blocked || 0)}</span><button type="button" class="outline-button" data-go-tab="tasks">${t("查看任务")}</button></div>`);
     if (item.attention?.deliveries) lines.push(`<div><span>${t("{0} 条未读取通知投递失败或情况未确认", item.attention.deliveries)}</span><button type="button" class="outline-button" data-go-tab="activity">${t("核对消息")}</button></div>`);

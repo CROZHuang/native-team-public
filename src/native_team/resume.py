@@ -31,7 +31,7 @@ from .quota_capture import atomic_json, pseudonym, read_json, text
 from .quota_native import find_codex_binary
 from .recovery import alias_lock_held, inbox_waits
 from .schema import available, has_native_quota
-from .store import TeamError
+from .store import TeamError, client_capabilities
 
 RESUME_BINDINGS_FILE = "resume-sessions.json"
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,160}$")
@@ -635,8 +635,11 @@ def resolve_member_sessions(
         except OSError:
             key = None
 
+    # Local agy discovery serves agy members only; a roster without one (for example only
+    # manual-inbox DeepSeek Harness members) reads no agy conversations or capture files.
+    has_agy = any(m.get("provider") == "agy" for m in members)
     hmac_to_uuid = {}
-    if key is not None:
+    if key is not None and has_agy:
         candidate_ids = set(discover_agy_candidates(agy_home))
         for item in bindings.values():
             candidate_ids.add(item["session_id"])
@@ -650,12 +653,23 @@ def resolve_member_sessions(
                FROM native_quota_sources WHERE association='verified'"""
         ):
             ledger_sources[row["member_id"]] = dict(row)
-    pending_agy = _pending_agy_quota_keys(state_dir)
+    pending_agy = _pending_agy_quota_keys(state_dir) if has_agy else {}
 
     resolved = {}
     for m in members:
         mid = m["member_id"]
         provider = m["provider"]
+        if not client_capabilities(provider)["resume"]:
+            # DeepSeek Harness (or a client this version does not know): nothing to discover,
+            # no session or model to inherit.
+            resolved[mid] = {
+                "session_id": None,
+                "source": None,
+                "model": "",
+                "effort": "",
+                "model_source": None,
+            }
+            continue
         bound = _lookup_binding(bindings, mid, m["project"], m["alias"])
         src_row = ledger_sources.get(mid)
         quota_model = valid_model_name(
@@ -857,7 +871,11 @@ def inspect_resume(
                 lock_held = None
                 wait_count = None
 
-                if prov in {"agy", "claude"}:
+                if not client_capabilities(prov)["resume"]:
+                    # A manual-inbox client: resume never launches or selects it.
+                    online_state = "inactive" if mstate != "active" else "manual_only"
+                    default_selected = False
+                elif prov in {"agy", "claude"}:
                     lock_held = alias_lock_held(
                         state_dir, prov, mr["project"], mr["alias"]
                     )
@@ -894,7 +912,7 @@ def inspect_resume(
                     active_count += 1
                     if online_state in {"online_waiting", "online_active", "codex_monitored"}:
                         online_count += 1
-                    else:
+                    elif online_state != "manual_only":
                         offline_count += 1
 
                 team_members.append(
@@ -2321,6 +2339,9 @@ def build_launch_plans(
     agy_idx = 0
     plans = []
     for team, member in team_member_pairs:
+        if not client_capabilities(member.get("provider"))["resume"]:
+            # Mixed batches stay usable: the others still launch.
+            continue
         stagger = 0.0
         if member.get("provider") == "agy" and member.get("session_id"):
             stagger = round(agy_idx * float(stagger_step), 3)
@@ -2789,6 +2810,8 @@ def _status_badge(member):
         return "后台 monitor 托管"
     if st == "codex_unmonitored":
         return "monitor 未运行"
+    if st == "manual_only":
+        return "手动收件 · 不支持自动恢复"
     return "非活动 (inactive)"
 
 
@@ -3199,6 +3222,8 @@ def run_interactive_tui(
                 mid = cur["member_id"]
                 if mid in selected_ids:
                     selected_ids.remove(mid)
+                elif not client_capabilities(cur["provider"])["resume"]:
+                    notice = f"{cur['alias']} 使用手动收件，resume 不会启动它。"
                 else:
                     selected_ids.add(mid)
                     if cur.get("lock_held") is True:
@@ -3485,6 +3510,12 @@ def run_resume_cli(
         missing = sorted(alias_set - found_aliases)
         if missing:
             raise TeamError(f"未在目标团队中找到成员别名: {', '.join(missing)}")
+        manual = sorted(
+            {m["alias"] for _, m in selected_pairs if not client_capabilities(m["provider"])["resume"]}
+        )
+        if manual:
+            # stderr keeps --json output intact; the other aliases still launch.
+            print(f"已跳过（手动收件，resume 不启动）: {', '.join(manual)}", file=sys.stderr)
     elif all_offline or dry_run:
         for t in teams:
             if not team and t["state"] != "active":
@@ -3494,7 +3525,10 @@ def run_resume_cli(
                     selected_pairs.append((t, m))
 
     monitor_action = None
-    if (explicit_action or dry_run) and not no_services:
+    skipped_only = bool(alias_set) and not any(
+        client_capabilities(m["provider"])["resume"] for _, m in selected_pairs
+    )
+    if (explicit_action or dry_run) and not no_services and not skipped_only:
         if not snapshot["monitor"].get("running"):
             monitor_action = ensure_monitor_running(state_dir, dry_run=dry_run or not explicit_action)
 

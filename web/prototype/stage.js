@@ -415,8 +415,16 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     "sprite-wings": ["#deffe8", "#6ce8c3", "#1baa9c"],
     "sprite-shell": ["#d6ffda", "#6effce", "#2dcba7", "#158c8e"],
     "sprite-glass": ["#08293a", "#08454f", "#0c5960"],
+    // DeepSeek Harness whale (accepted T2 art, whale-shell.svg): its stops keep their own offsets.
+    "whale-body": [["#bceafe", 0], ["#7dd3fc", .33], ["#69c9fa", .72], ["#53bcfa", 1]],
+    "whale-fin": [["#a5e3fe", 0], ["#7dd3fc", .5], ["#4fb5f2", 1]],
+    "whale-belly": [["#ffffff", 0], ["#f4fbff", .6], ["#e2f4ff", 1]],
+    "whale-spout": [["#ffffff", 0], ["#d4f2ff", .55], ["#7dd3fc", 1]],
   }).map(([name, colors]) => `<linearGradient id="stage-${name}" x2="0" y2="1">
-    ${colors.map((color, i) => `<stop offset="${i / (colors.length - 1)}" stop-color="${color}"/>`).join("")}
+    ${colors.map((stop, i) => {
+      const [color, offset] = Array.isArray(stop) ? stop : [stop, i / (colors.length - 1)];
+      return `<stop offset="${offset}" stop-color="${color}"/>`;
+    }).join("")}
   </linearGradient>`).join("");
 
   // Draw the soft shells at twice the face resolution. The ten expressions below
@@ -458,6 +466,35 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
       <path class="bot-star" d="M52 11Q54 21 65 24Q54 27 52 37Q50 27 39 24Q50 21 52 11Z" fill="#e3ffc4" stroke-width="2.4"/>
       ${paired(`<ellipse class="bot-cheek" cx="32" cy="57" rx="4" ry="2.4" fill="#39bdaf" stroke="none"/>`)}
     </g>`,
+    // The whale: spout (working only), forked tail, body with white belly, right flipper.
+    dsh: `<g class="bot-spout">
+      <path class="bot-rim" d="M51 23.5C50.5 16.5 47.5 11.5 41.5 11.8M53 23.5C53.5 16.5 56.5 11.5 62.5 11.8" stroke-width="5.6"/>
+      <path d="M51 23.5C50.5 16.5 47.5 11.5 41.5 11.8M53 23.5C53.5 16.5 56.5 11.5 62.5 11.8" fill="none" stroke="#0B3B60" stroke-width="3.6"/>
+      <path d="M51 23.5C50.5 16.5 47.5 11.5 41.5 11.8M53 23.5C53.5 16.5 56.5 11.5 62.5 11.8" fill="none" stroke="#d4f2ff" stroke-width="1.6"/>
+      <circle cx="52" cy="8.2" r="2.2" fill="#e6f7ff" stroke="#0B3B60" stroke-width="1.9"/>
+      <circle cx="37.5" cy="14.8" r="2.1" fill="#d4f2ff" stroke="#0B3B60" stroke-width="1.9"/>
+      <circle cx="66.5" cy="14.8" r="2.1" fill="#d4f2ff" stroke="#0B3B60" stroke-width="1.9"/>
+      </g>
+      <g class="bot-tail">
+      <path class="bot-rim" d="M27 59.5C22.5 58.5 18.5 57.5 15.8 55.2C13.5 48.2 9.5 41.2 4.8 41.8C1.8 42.2 2.4 48.8 7.8 53.2C9.4 54.4 9.8 55.3 9.8 56C9.8 56.8 8.8 57.6 7.2 58.6C2.8 61.2 2.6 66.8 6.8 68.2C10.8 69.5 14.8 65.8 18.8 65.8C22 65.8 25 67.2 28.5 68.5Z"/>
+      <path d="M27 59.5C22.5 58.5 18.5 57.5 15.8 55.2C13.5 48.2 9.5 41.2 4.8 41.8C1.8 42.2 2.4 48.8 7.8 53.2C9.4 54.4 9.8 55.3 9.8 56C9.8 56.8 8.8 57.6 7.2 58.6C2.8 61.2 2.6 66.8 6.8 68.2C10.8 69.5 14.8 65.8 18.8 65.8C22 65.8 25 67.2 28.5 68.5Z" fill="url(#stage-whale-fin)"/>
+      <path d="M7.2 46.8Q10.2 50 13.5 53.5" fill="none" stroke="#e6f7ff" stroke-width="2"/>
+      </g>
+      <path class="bot-rim" d="M24 54C22 36 34 24 53 24C70 24 81 33 85 47C88 58 86 71 75 76.5C66 80.5 42 80.5 31 76.5C24 73.5 22 65 24 54Z"/>
+      <path d="M24 54C22 36 34 24 53 24C70 24 81 33 85 47C88 58 86 71 75 76.5C66 80.5 42 80.5 31 76.5C24 73.5 22 65 24 54Z" fill="url(#stage-whale-body)"/>
+      <path d="M25.5 67.4Q54 69.6 84.5 63.4C83.8 70.4 79.8 74.6 75 76.5C66 80.5 42 80.5 31 76.5C26.8 74.7 24.8 71.2 25.5 67.4Z" fill="url(#stage-whale-belly)" stroke="none"/>
+      <path d="M40.5 70.6V77.2M53 71V78.2M65.5 70.2V77" fill="none" stroke="#bae6fd" stroke-width="2.1"/>
+      <path d="M25.5 67.4Q54 69.6 84.5 63.4" fill="none" stroke-width="2.2"/>
+      <path d="M24 54C22 36 34 24 53 24C70 24 81 33 85 47C88 58 86 71 75 76.5C66 80.5 42 80.5 31 76.5C24 73.5 22 65 24 54Z" fill="none"/>
+      <path d="M34 34Q41 27.5 55 27.5M61 28.2h.2" fill="none" stroke="#f0faff" stroke-width="2.8"/>
+      <path d="M49.5 25.8Q52 24.2 54.5 25.8" fill="none" stroke-width="1.9"/>
+      <ellipse class="bot-cheek" cx="32.5" cy="57.5" rx="4.2" ry="2.2" fill="#f9a8c9" stroke="none"/>
+      <ellipse class="bot-cheek" cx="71.5" cy="57.5" rx="4.2" ry="2.2" fill="#f9a8c9" stroke="none"/>
+      <g class="bot-flipper">
+      <path class="bot-rim" d="M77.5 64C85.5 62.5 94 66 93 72C92 76.5 84 76.6 77 72.6Z" stroke-width="5.5"/>
+      <path d="M77.5 64C85.5 62.5 94 66 93 72C92 76.5 84 76.6 77 72.6Z" fill="url(#stage-whale-fin)"/>
+      <path d="M81.5 68Q86.5 68 89 70.4" fill="none" stroke="#e6f7ff" stroke-width="1.9"/>
+      </g>`,
     other: `<path d="M52 24V12"/><circle class="bot-orb" cx="52" cy="11" r="4.4" fill="#e7eefb"/>
       <rect x="19" y="24" width="66" height="53" rx="22" fill="#6e7f9e"/>
       <rect x="27" y="36" width="50" height="30" rx="15" fill="#131e38" stroke="none"/>`,
@@ -470,13 +507,15 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
       codex: `<path class="bot-mouth" d="M23 27.3q1.5 2 3 0q1.5 2 3 0"/>`,
       claude: `<path class="bot-eye" d="M23.6 27.2q2.4-1.3 4.8 0Q26 31 23.6 27.2"/><path class="bot-mouth" d="M23.2 28.8q1.4 1 2.8-.3q1.4 1.3 2.8.3"/>`,
       agy: `<path class="bot-mouth" d="M24 26.6q2 2 4 0"/>`,
+      dsh: `<path class="bot-mouth" d="M23.5 28.2q2.5 2 5 0"/>`,
       other: `<path class="bot-mouth" d="M23.5 29.4q2.5 1.9 5 0"/>`,
     }[kind];
-    const gap = { codex: 6.7, claude: 6.75, agy: 5.7, other: 5.5 }[kind];
+    const gap = { codex: 6.7, claude: 6.75, agy: 5.7, dsh: 6.2, other: 5.5 }[kind];
     const eyes = [26 - gap, 26 + gap].map((x) => `
       <rect class="bot-eye" x="${x - 2}" y="21.3" width="4" height="6.4" rx="2"/>
       <circle class="bot-spark" cx="${x - .5}" cy="22.9" r=".85"/>`).join("");
-    const dots = kind === "other" ? -3.2 : -1.2;
+    // Busy dots clear the antenna orb (other) and the whale's working spout (dsh).
+    const dots = { other: -3.2, dsh: -3.0 }[kind] ?? -1.2;
     return `<span class="bot bot-${kind}" aria-hidden="true">
       <svg class="bot-svg" viewBox="0 0 52 46" focusable="false">
         <ellipse class="bot-shadow" cx="26" cy="41.5" rx="13.5" ry="2.6"/>
@@ -535,7 +574,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
             <ellipse class="bot-ring" cx="26" cy="29.6" rx="1.9" ry="2.2"/>
           </g>
         </g>
-        ${kind === "agy" ? "" : `<g class="bot-shell" transform="scale(.5)">${paws}</g>`}
+        ${kind === "agy" || kind === "dsh" ? "" : `<g class="bot-shell" transform="scale(.5)">${paws}</g>`}
       </svg>
     </span>`;
   }

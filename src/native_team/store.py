@@ -10,7 +10,36 @@ import uuid
 from . import checkouts
 
 
-CLIENT_PROVIDERS = ("codex", "agy", "claude")
+CLIENT_PROVIDERS = ("codex", "agy", "claude", "dsh")
+CLIENT_LABELS = {
+    "codex": "Codex",
+    "agy": "agy",
+    "claude": "Claude Code",
+    "dsh": "DeepSeek Harness",
+}
+# What Native Team relies on for each client; model metadata is kept apart and shown only
+# when verified. identity: how a conversation holds its alias ("native_id" = a thread or
+# session UUID, "connection" = the live MCP connection's alias lock). wake: "monitor"
+# (Native Team's background service), "native_wait" (the client's own background wait) or
+# "manual" (the client reads its inbox when its user starts a turn). resume: whether
+# `native-team resume` may launch it. subscription: "native_quota" when a native quota
+# source is collected, "none" when no reading exists (posture stays unknown).
+CLIENT_CAPABILITIES = {
+    "codex": {"identity": "native_id", "wake": "monitor", "resume": True, "subscription": "native_quota"},
+    "agy": {"identity": "connection", "wake": "native_wait", "resume": True, "subscription": "native_quota"},
+    "claude": {"identity": "native_id", "wake": "native_wait", "resume": True, "subscription": "native_quota"},
+    "dsh": {"identity": "connection", "wake": "manual", "resume": False, "subscription": "none"},
+}
+UNKNOWN_CLIENT = {"identity": "unknown", "wake": "manual", "resume": False, "subscription": "none"}
+
+
+def client_capabilities(provider):
+    """The built-in capability row; an unknown provider (a newer ledger) gets the safe default."""
+    return {
+        "provider": provider,
+        "label": CLIENT_LABELS.get(provider, str(provider)),
+        **CLIENT_CAPABILITIES.get(provider, UNKNOWN_CLIENT),
+    }
 CLAUDE_ALIASES = (
     "claude-rules",
     "claude-history",
@@ -277,6 +306,8 @@ class Store:
         elif native_id is not None:
             raise TeamError(
                 "agy is a native tool client; it has no external notification target"
+                if provider == "agy"
+                else f"{CLIENT_LABELS[provider]} joins through its live connection; it has no external notification target"
             )
         with self.transaction() as db:
             prior = db.execute(

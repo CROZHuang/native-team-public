@@ -16,7 +16,7 @@ from .peers import PeerStore
 from .peer_tools import register
 from .quota_alerts import attach_mcp_quota_alert
 from .checkouts import project_path
-from .store import CLAUDE_ALIASES, Store, TeamError, conversation_uuid
+from .store import CLAUDE_ALIASES, Store, TeamError, client_capabilities, conversation_uuid
 
 
 def serve(state, provider):
@@ -89,7 +89,9 @@ def serve(state, provider):
                 raise TeamError(
                     "The supplied session UUID differs from this Claude Code session"
                 )
-        if provider == "agy" or (provider == "claude" and alias in CLAUDE_ALIASES):
+        if client_capabilities(provider)["identity"] == "connection" or (
+            provider == "claude" and alias in CLAUDE_ALIASES
+        ):
             identity.acquire(provider, project, alias)
         try:
             participant = store.join(provider, alias, checkout, native_id)
@@ -101,6 +103,7 @@ def serve(state, provider):
         result = {
             "participant": participant,
             "coordination": store.status(participant["id"], include_closed=False),
+            "client": client_capabilities(provider),
         }
         if provider == "codex":
             result["notifications"] = (
@@ -129,6 +132,16 @@ def serve(state, provider):
                     "--coalesce",
                     "3",
                 ]
+            )
+        elif client_capabilities(provider)["wake"] == "manual":
+            # No background wait or recovery watch: this client reads its inbox when its user
+            # starts a turn, and the team sees nothing that claims it is online.
+            result["notifications"] = (
+                "manual inbox: no background wait in this release. At the start of each turn "
+                "read team_state, run peer_sync (while more is true, call it again with after set "
+                "to the returned cursor), peer_ack the last page, then act on the returned action "
+                "(a task cannot be taken before the ack). Teammates wait for your next turn; "
+                "nothing wakes this conversation."
             )
         else:
             from .startup import recovery_guidance

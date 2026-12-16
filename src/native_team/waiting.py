@@ -65,6 +65,10 @@ def _pending(path, project, alias, mode):
             "SELECT id,provider,native_id FROM members WHERE project=? AND alias=?",
             (project, alias),
         ).fetchone()
+        if member is not None and member["provider"] == "dsh":
+            raise TeamError(
+                "DeepSeek Harness reads its inbox manually in this release; run peer_sync at the start of each turn"
+            )
         if member is None or member["provider"] not in {"agy", "claude"}:
             raise TeamError(
                 "Read-only wait needs this project's enrolled agy or Claude Code alias"

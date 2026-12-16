@@ -11,7 +11,7 @@ from . import checkouts
 from .inspection import readonly_snapshot
 from .monitor import summary as monitor_summary
 from .schema import available, has_availability
-from .store import LedgerTooNew, TeamError
+from .store import CLIENT_PROVIDERS, LedgerTooNew, TeamError, client_capabilities
 from .availability import member_progress
 from .workbench_workflow import trusted_models, workflow_history
 from .quota_collector import collector_status
@@ -116,11 +116,20 @@ def directory(state):
         cooldowns = "0"
         args = ()
         if has_availability(db):
-            cooldowns = """(SELECT count(*) FROM peer_members pm
+            # The directory count means quota cooldowns. A client with no quota source can
+            # record a pause; the team's own page shows it as a pause, not here.
+            quotaless = tuple(
+                provider
+                for provider in CLIENT_PROVIDERS
+                if client_capabilities(provider)["subscription"] == "none"
+            )
+            cooldowns = f"""(SELECT count(*) FROM peer_members pm
                 JOIN member_availability a ON a.member_id=pm.member_id
+                JOIN members cm ON cm.id=pm.member_id
                 WHERE pm.team_id=t.id AND pm.state='active' AND a.status='cooldown'
-                AND (a.resume_after IS NULL OR a.resume_after>?))"""
-            args = (stamp,)
+                AND (a.resume_after IS NULL OR a.resume_after>?)
+                AND cm.provider NOT IN ({",".join("?" * len(quotaless))}))"""
+            args = (stamp, *quotaless)
         rows = []
         # One read transaction and one aggregate query, independent of team count.
         for row in db.execute(

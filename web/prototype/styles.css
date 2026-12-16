@@ -792,3 +792,42 @@ path.bot-lens { stroke-width: 2.6; }
 .detail-switches li { display: flex; flex-wrap: wrap; gap: 3px 10px; }
 .detail-switches time { color: var(--muted); font-size: .8125rem; font-variant-numeric: tabular-nums; }
 .seat-model.seat-model-unknown { border-style: dashed; background: rgba(7, 18, 66, .38); color: rgba(255, 255, 255, .78); font-style: italic; font-weight: 500; }
+
+/* ---- DeepSeek Harness (dsh): the glacier-blue whale, accepted T2 art -------------------- */
+/* Light tokens; the stage paper stays light in both themes, so only the roster avatar changes in dark. */
+.seat[data-provider="dsh"] { --provider: #7DD3FC; }
+/* A 1px whale-outline edge keeps the light strip visible on the paper (11.6:1 on #fff, 10.0:1 on #e9eefa). */
+.seat[data-provider="dsh"] .seat-card::before { box-shadow: inset -1px 0 0 #0B3B60; }
+.avatar-dsh { background: #e6f6ff; color: #0B3B60; box-shadow: inset 0 0 0 1px rgba(11, 59, 96, .22); }
+/* The whale glyph draws its own colours; only its eye takes the inherited stroke, as in the art preview. */
+.avatar-dsh svg { width: 20px; height: 20px; stroke-width: 1; }
+.seat-head .avatar-dsh svg { width: 16px; height: 16px; }
+@media (max-width: 1180px) { .avatar-dsh svg { width: 16px; height: 16px; } }
+:root[data-theme="dark"] .avatar-dsh { background: #cbeafb; color: #0B3B60; }
+/* After the dark rule on purpose (equal specificity): seat cards stay on light paper in both themes. */
+.stage .seat .avatar-dsh { background: #e6f6ff; color: #0B3B60; }
+
+.bot-dsh { --bot-ink: #0B3B60; --bot-glow: #0B3B60; --bot-lens: #92400E; }
+.bot-dsh .bot-rim { stroke: #e6f7ff; }
+.bot-dsh .bot-tail { transform-origin: 25px 62px; }
+.bot-dsh .bot-flipper { transform-origin: 78px 67px; }
+.bot-dsh .bot-spout { transform-origin: 52px 24px; display: none; }
+/* The spout shows only while working, and only under the working face. */
+.seat:not(.seat-lifted):not(.seat-speaking):not(.seat-receiving)[data-mood="working"] .bot-dsh .bot-spout { display: block; animation: bot-spout 4.6s ease-in-out infinite; }
+.seat[data-mood="idle"] :where(.bot-dsh) .bot-head { animation: bot-whale-float 4.4s ease-in-out var(--bot-lag, 0s) infinite; }
+.seat[data-mood="idle"] .bot-dsh .bot-tail { animation: bot-tail-sway 4.4s ease-in-out var(--bot-lag, 0s) infinite; }
+.seat[data-mood="idle"] .bot-dsh .bot-shadow { transform-origin: 26px 41.5px; animation: bot-whale-shadow 4.4s ease-in-out var(--bot-lag, 0s) infinite; }
+.seat.seat-receiving .bot-dsh .bot-tail { animation: bot-tail-wag .48s ease-in-out; }
+@keyframes bot-whale-float { 0%, 100% { transform: translateY(0) rotate(-.8deg); } 50% { transform: translateY(-2.3px) rotate(1.1deg); } }
+@keyframes bot-tail-sway { 0%, 100% { transform: rotate(-4deg); } 50% { transform: rotate(5deg); } }
+@keyframes bot-tail-wag { 0%, 100% { transform: rotate(0); } 35% { transform: rotate(12deg); } 70% { transform: rotate(-8deg); } }
+@keyframes bot-whale-shadow { 0%, 100% { transform: scaleX(1); opacity: 1; } 50% { transform: scaleX(.82); opacity: .7; } }
+/* Rises for about a third of the cycle, then rests. */
+@keyframes bot-spout {
+  0%, 8%, 48%, 100% { opacity: 0; transform: translateY(4px) scale(.35); }
+  16% { opacity: .95; transform: translateY(-1px) scale(1.04); }
+  32% { opacity: 1; transform: translateY(0) scale(1); }
+  44% { opacity: .3; transform: translateY(-2px) scale(1.06); }
+}
+/* Reduced motion: the existing .bot rule stops every animation, so the whale holds still and the
+   working spout stays as a still picture (opacity 1, no transform), as in the accepted art. */

@@ -36,6 +36,7 @@ PORTABLE_TESTS = (
     "test_resume",
     "test_restart_replay",
     "test_per_window_quota",
+    "test_dsh_client",
 )
 
 

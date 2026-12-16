@@ -53,6 +53,10 @@ def applicable(window, provider, model):
         return window.get("group") == "codex" or bool(
             model and window.get("model") == model
         )
+    if provider != "agy":
+        # Model-family matching is agy's rule (one account, several model families).
+        # Any other client, such as DeepSeek Harness, has no native window to apply.
+        return False
     family = next(
         (x for x in ("gemini", "claude", "gpt") if model.casefold().startswith(x)), None
     )
