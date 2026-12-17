@@ -448,27 +448,95 @@ class ResumeSkipsDshTests(DshFixture):
 
 
 class DshConnectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_connection_does_not_gain_authority_by_naming_a_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            state = root / "state"
+            state.mkdir()
+            lane = {"alias": "whale", "project": str(root)}
+            pin = {**lane, "session_sha256": "a" * 64}
+            (state / "dsh-bindings.json").write_text(json.dumps([pin]))
+            (state / "dsh-bindings.json").chmod(0o600)
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=[
+                    "-m",
+                    "native_team.cli",
+                    "--state",
+                    str(state),
+                    "mcp",
+                    "--client",
+                    "dsh",
+                ],
+            )
+            async with (
+                stdio_client(params) as (read, write),
+                ClientSession(read, write) as session,
+            ):
+                await session.initialize()
+                for args in (
+                    lane,
+                    {**lane, "native_session_id": pin["session_sha256"]},
+                ):
+                    result = await session.call_tool("team_join", args)
+                    self.assertTrue(result.isError)
+                self.assertTrue((await session.call_tool("team_state", {})).isError)
+                with Store(state).transaction() as db:
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM members").fetchone()[0], 0
+                    )
+
     async def test_connection_holds_the_alias_and_join_returns_manual_inbox(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             project = root / "project"
             project.mkdir()
+            state = root / "state"
+            state.mkdir()
+            pin = {
+                "project": str(project),
+                "alias": "whale",
+                "session_sha256": "a" * 64,
+            }
+            bindings = state / "dsh-bindings.json"
+            bindings.write_text(json.dumps([pin]))
+            bindings.chmod(0o600)
             async with AsyncExitStack() as stack:
                 sessions = []
                 for _ in range(2):
                     params = StdioServerParameters(
                         command=sys.executable,
-                        args=["-m", "native_team.cli", "--state", str(root / "state"), "mcp", "--client", "dsh"],
+                        args=[
+                            "-m",
+                            "native_team.cli",
+                            "--state",
+                            str(root / "state"),
+                            "mcp",
+                            "--client",
+                            "dsh",
+                        ],
+                        env={"NATIVE_TEAM_DSH_SESSION_SHA256": pin["session_sha256"]},
                     )
                     read, write = await stack.enter_async_context(stdio_client(params))
-                    session = await stack.enter_async_context(ClientSession(read, write))
+                    session = await stack.enter_async_context(
+                        ClientSession(read, write)
+                    )
                     await asyncio.wait_for(session.initialize(), timeout=10)
                     sessions.append(session)
 
                 async def call(index, name, args):
-                    return await asyncio.wait_for(sessions[index].call_tool(name, args), timeout=10)
+                    return await asyncio.wait_for(
+                        sessions[index].call_tool(name, args), timeout=10
+                    )
 
-                first = await call(0, "team_join", {"alias": "whale", "project": str(project)})
+                for wrong in (
+                    {"alias": "new", "project": str(project)},
+                    {"alias": "whale", "project": str(root)},
+                ):
+                    self.assertTrue((await call(0, "team_join", wrong)).isError)
+                first = await call(
+                    0, "team_join", {"alias": "whale", "project": str(project)}
+                )
                 self.assertFalse(first.isError, str(first.content))
                 joined = first.structuredContent or json.loads(first.content[0].text)
                 self.assertEqual(joined["participant"]["provider"], "dsh")
@@ -477,21 +545,61 @@ class DshConnectionTests(unittest.IsolatedAsyncioTestCase):
                 guidance = joined["notifications"]
                 self.assertIn("manual inbox", guidance)
                 # A task can be taken only after the ack, so the order is read, sync, ack, act.
-                order = [guidance.index(step) for step in ("team_state", "peer_sync", "peer_ack", "then act")]
+                order = [
+                    guidance.index(step)
+                    for step in ("team_state", "peer_sync", "peer_ack", "then act")
+                ]
                 self.assertEqual(order, sorted(order))
                 # Paging is spelled out: a first page alone must not be acked as the whole inbox.
-                self.assertIn("while more is true, call it again with after set to the returned cursor", guidance)
+                self.assertIn(
+                    "while more is true, call it again with after set to the returned cursor",
+                    guidance,
+                )
                 self.assertNotIn("recovery_setup", joined)
                 self.assertNotIn("wait_command", joined)
 
                 # A second live connection cannot act as the same alias.
-                second = await call(1, "team_join", {"alias": "whale", "project": str(project)})
+                second = await call(
+                    1, "team_join", {"alias": "whale", "project": str(project)}
+                )
                 self.assertTrue(second.isError)
-                self.assertIn("held by another live native MCP connection", str(second.content))
+                self.assertIn(
+                    "held by another live native MCP connection", str(second.content)
+                )
                 # One connection cannot become a second identity either.
-                other = await call(0, "team_join", {"alias": "whale-2", "project": str(project)})
+                other = await call(
+                    0, "team_join", {"alias": "whale-2", "project": str(project)}
+                )
                 self.assertTrue(other.isError)
                 self.assertIn("already joined to another identity", str(other.content))
+                for invalid in (
+                    "not json",
+                    "{}",
+                    "[]",
+                    json.dumps([pin, pin]),
+                    json.dumps([{**pin, "session_sha256": "b" * 64}]),
+                ):
+                    bindings.write_text(invalid)
+                    self.assertTrue((await call(0, "team_state", {})).isError)
+                    self.assertTrue(
+                        (
+                            await call(
+                                0,
+                                "team_availability",
+                                {"status": "ready", "revision": 0},
+                            )
+                        ).isError
+                    )
+                bindings.unlink()
+                self.assertTrue((await call(0, "team_state", {})).isError)
+                if os.name == "posix":
+                    bindings.write_text(json.dumps([pin]))
+                    bindings.chmod(0o644)
+                    self.assertTrue((await call(0, "team_state", {})).isError)
+                    saved = bindings.rename(state / "other.json")
+                    saved.chmod(0o600)
+                    bindings.symlink_to(saved)
+                    self.assertTrue((await call(0, "team_state", {})).isError)
 
 
 if __name__ == "__main__":

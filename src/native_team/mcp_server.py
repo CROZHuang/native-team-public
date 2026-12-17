@@ -1,9 +1,12 @@
 """Project tools called by the native clients; no provider inference backend."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
+import re
 import shlex
+import stat
 import time
 
 from mcp.server.fastmcp import FastMCP
@@ -16,7 +19,58 @@ from .peers import PeerStore
 from .peer_tools import register
 from .quota_alerts import attach_mcp_quota_alert
 from .checkouts import project_path
-from .store import CLAUDE_ALIASES, Store, TeamError, client_capabilities, conversation_uuid
+from .store import (
+    CLAUDE_ALIASES,
+    Store,
+    TeamError,
+    client_capabilities,
+    conversation_uuid,
+)
+
+
+def _require_dsh_session(state, project, alias):
+    """Only the session-scoped Harness plugin starts a child with a binding.
+
+    The generic web MCP manager shares one connection across conversations.
+    Never take this value from tool arguments. Recheck local revocation before
+    every operation, including calls made on an already joined connection.
+    """
+    digest = os.environ.get("NATIVE_TEAM_DSH_SESSION_SHA256", "")
+    refused = (
+        "Use the approved DeepSeek Harness session and its scoped Native Team plugin"
+    )
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise TeamError(refused)
+    try:
+        path = state / "dsh-bindings.json"
+        if path.is_symlink():
+            raise TeamError(refused)
+        flags = (
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or (
+                os.name == "posix"
+                and (info.st_uid != os.getuid() or info.st_mode & 0o077)
+            ):
+                raise TeamError(refused)
+            data = handle.read(65537)
+            if len(data) > 65536:
+                raise TeamError(refused)
+            bindings = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        raise TeamError(refused) from None
+    if not isinstance(bindings, list) or not all(isinstance(b, dict) for b in bindings):
+        raise TeamError(refused)
+    matches = [
+        b
+        for b in bindings
+        if b.get("session_sha256") == digest
+        or (b.get("project"), b.get("alias")) == (project, alias)
+    ]
+    if matches != [{"project": project, "alias": alias, "session_sha256": digest}]:
+        raise TeamError(refused)
 
 
 def serve(state, provider):
@@ -42,6 +96,10 @@ def serve(state, provider):
     def actor():
         if participant is None:
             raise TeamError("Join this native conversation first")
+        if provider == "dsh":
+            _require_dsh_session(
+                store.state, participant["project"], participant["alias"]
+            )
         if claude_needs_confirmation:
             raise TeamError(
                 "Rejoin with this Claude session's current UUID before using the team"
@@ -75,7 +133,11 @@ def serve(state, provider):
                 "This native connection is already joined to another identity"
             )
         native_id = None
-        if provider == "codex":
+        if provider == "dsh":
+            if native_session_id is not None:
+                raise TeamError("DeepSeek Harness supplies its own session binding")
+            _require_dsh_session(store.state, project, alias)
+        elif provider == "codex":
             native_id = native_session_id or os.environ.get("CODEX_THREAD_ID")
         elif provider == "claude":
             inherited = os.environ.get("CLAUDE_CODE_SESSION_ID")
