@@ -294,13 +294,18 @@
     return "";
   }
 
+  // The mascot follows the model family, not the program (owner, 2026-12-16): DeepSeek in Codex CLI
+  // ("deepseek") is drawn as the same DeepSeek whale as DeepSeek Harness ("dsh"), under its own label.
+  // agy keeps its own mascot whatever model it runs.
   const providerKey = (provider) => {
     const value = String(provider || "").toLowerCase();
+    if (value === "deepseek") return "dsh";
     return value === "agy" || value === "codex" || value === "claude" || value === "dsh" ? value : "other";
   };
-  const providerLabel = (provider) => ({ codex: "Codex", claude: "Claude", agy: "agy", dsh: "DeepSeek Harness" }[providerKey(provider)] || String(provider || ""));
-  // DeepSeek Harness works through an API key and has no weekly limit (owner, 2026-12-15), so it has no
-  // quota source (store.py: subscription "none"). What its member records (a pause, or that it is
+  const providerLabel = (provider) => String(provider || "").toLowerCase() === "deepseek" ? "DeepSeek"
+    : ({ codex: "Codex", claude: "Claude", agy: "agy", dsh: "DeepSeek Harness" }[providerKey(provider)] || String(provider || ""));
+  // DeepSeek (DeepSeek Harness, or DeepSeek in Codex CLI) works through an API key and has no weekly
+  // limit (owner, 2026-12-15), so it has no quota source (store.py: subscription "none"). What its member records (a pause, or that it is
   // conserving) is the member's own note, never a quota state, so it stays out of every quota label,
   // count and link on this page.
   function quotaless(member) {
@@ -555,7 +560,7 @@
       <section class="memory-sources"><h3>${t("成果与依据")}</h3>${source.live ? (memory.taskIds.length ? `<div class="memory-evidence-links">${memory.taskIds.map((id) => detailButton("task", id, item.tasks.find((task) => task.id === id).title, "outline-button")).join("")}</div>` : `<p class="muted">${t("已加载记录中尚无已验收任务。")}</p>`) : list(memory.evidence, "memory-list")}<p class="view-note">${source.live ? t("来源为已有共享工作板、决定和任务证据；未生成 AI 总结。更早的任务可在“任务与评审”中继续加载。") : t("当前均为示例条目。真实接入后，这里应指向可检查的共享成果。")}</p></section>`;
   }
 
-  const stage = window.nativeTeamStage({ esc, providerAvatar, providerLabel, availabilityLabel, taskStates });
+  const stage = window.nativeTeamStage({ esc, providerAvatar, providerLabel, providerKey, availabilityLabel, taskStates });
 
   function renderPanel() {
     preserveView(renderPanelContents);

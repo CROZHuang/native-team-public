@@ -10,12 +10,13 @@ import uuid
 from . import checkouts
 
 
-CLIENT_PROVIDERS = ("codex", "agy", "claude", "dsh")
+CLIENT_PROVIDERS = ("codex", "agy", "claude", "dsh", "deepseek")
 CLIENT_LABELS = {
     "codex": "Codex",
     "agy": "agy",
     "claude": "Claude Code",
     "dsh": "DeepSeek Harness",
+    "deepseek": "DeepSeek (Codex CLI)",
 }
 # What Native Team relies on for each client; model metadata is kept apart and shown only
 # when verified. identity: how a conversation holds its alias ("native_id" = a thread or
@@ -29,6 +30,10 @@ CLIENT_CAPABILITIES = {
     "agy": {"identity": "connection", "wake": "native_wait", "resume": True, "subscription": "native_quota"},
     "claude": {"identity": "native_id", "wake": "native_wait", "resume": True, "subscription": "native_quota"},
     "dsh": {"identity": "connection", "wake": "manual", "resume": False, "subscription": "none"},
+    # DeepSeek models run in Codex CLI with their own Codex home and an API key: the Codex thread
+    # holds the alias, the member reads its inbox by hand, nothing launches it, and there is no
+    # quota reading (the Codex collector reads only provider "codex").
+    "deepseek": {"identity": "native_id", "wake": "manual", "resume": False, "subscription": "none"},
 }
 UNKNOWN_CLIENT = {"identity": "unknown", "wake": "manual", "resume": False, "subscription": "none"}
 
@@ -301,7 +306,7 @@ class Store:
             raise TeamError("Choose an existing project directory")
         if provider == "claude":
             self._check_claude_project(alias, checkout)
-        if provider in {"codex", "claude"}:
+        if provider in {"codex", "claude", "deepseek"}:
             native_id = conversation_uuid(provider, native_id)
         elif native_id is not None:
             raise TeamError(

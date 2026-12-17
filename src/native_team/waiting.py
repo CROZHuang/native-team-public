@@ -18,7 +18,7 @@ import time
 
 from .checkouts import project_path
 from .schema import available
-from .store import TeamError, check_ledger_version, conversation_uuid
+from .store import CLIENT_LABELS, TeamError, check_ledger_version, conversation_uuid
 from .availability import parse_resume_after, read_availability
 from .recovery import (
     RECEIPT_GRACE,
@@ -65,9 +65,10 @@ def _pending(path, project, alias, mode):
             "SELECT id,provider,native_id FROM members WHERE project=? AND alias=?",
             (project, alias),
         ).fetchone()
-        if member is not None and member["provider"] == "dsh":
+        if member is not None and member["provider"] in {"dsh", "deepseek"}:
             raise TeamError(
-                "DeepSeek Harness reads its inbox manually in this release; run peer_sync at the start of each turn"
+                f"{CLIENT_LABELS[member['provider']]} reads its inbox manually in this release; "
+                "run peer_sync at the start of each turn"
             )
         if member is None or member["provider"] not in {"agy", "claude"}:
             raise TeamError(

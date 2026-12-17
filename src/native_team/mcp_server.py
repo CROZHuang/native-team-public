@@ -28,6 +28,11 @@ from .store import (
 )
 
 
+_CANONICAL_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+
+
 def _require_dsh_session(state, project, alias):
     """Only the session-scoped Harness plugin starts a child with a binding.
 
@@ -76,6 +81,7 @@ def _require_dsh_session(state, project, alias):
 def serve(state, provider):
     store = Store(state)
     participant = None
+    joined_thread = None  # deepseek: the Codex thread this connection joined as
     claude_needs_confirmation = False
     peers = PeerStore(store)
     identity = ConnectionIdentity(store.state)
@@ -93,7 +99,31 @@ def serve(state, provider):
         ),
     )
 
+    def codex_thread():
+        """The Codex thread making THIS call, as the native host stamps it on the request.
+
+        Codex CLI does not give MCP children CODEX_THREAD_ID; it adds _meta.threadId to every
+        tool call and overwrites a caller's own value. Only that value counts: no environment or
+        argument fallback, and only a canonical lowercase UUID (decision 5eefb65f).
+        """
+        try:
+            meta = mcp.get_context().request_context.meta
+        except (LookupError, ValueError):
+            meta = None
+        thread = (getattr(meta, "model_extra", None) or {}).get("threadId")
+        if not isinstance(thread, str) or not _CANONICAL_UUID.fullmatch(thread):
+            raise TeamError(
+                "No Codex thread id came with this call; use this server from Codex CLI"
+            )
+        return thread
+
     def actor():
+        if provider == "deepseek":
+            thread = codex_thread()
+            if joined_thread is not None and joined_thread != thread:
+                raise TeamError(
+                    "This Native Team connection belongs to another Codex thread; join from your own thread"
+                )
         if participant is None:
             raise TeamError("Join this native conversation first")
         if provider == "dsh":
@@ -114,8 +144,19 @@ def serve(state, provider):
     def team_join(
         alias: str, project: str, native_session_id: str | None = None
     ) -> dict:
-        """Join this conversation. Codex uses CODEX_THREAD_ID. Claude uses CLAUDE_CODE_SESSION_ID or its own explicit session UUID when absent."""
-        nonlocal participant, claude_needs_confirmation
+        """Join this conversation. Codex uses CODEX_THREAD_ID. DeepSeek in Codex CLI is the thread making the call. Claude uses CLAUDE_CODE_SESSION_ID or its own explicit session UUID when absent."""
+        nonlocal participant, joined_thread, claude_needs_confirmation
+        if provider == "deepseek":
+            # The member is the Codex thread making this call (host metadata), never a named one.
+            if native_session_id is not None:
+                raise TeamError(
+                    "DeepSeek in Codex CLI joins as its own Codex thread; leave native_session_id out"
+                )
+            thread = codex_thread()
+            if joined_thread is not None and joined_thread != thread:
+                raise TeamError(
+                    "This Native Team connection belongs to another Codex thread; join from your own thread"
+                )
         checkout = str(Path(project).expanduser().resolve())
         project = str(project_path(store.state, checkout))
         if provider == "claude":
@@ -139,6 +180,8 @@ def serve(state, provider):
             _require_dsh_session(store.state, project, alias)
         elif provider == "codex":
             native_id = native_session_id or os.environ.get("CODEX_THREAD_ID")
+        elif provider == "deepseek":
+            native_id = thread
         elif provider == "claude":
             inherited = os.environ.get("CLAUDE_CODE_SESSION_ID")
             native_id = conversation_uuid(
@@ -157,6 +200,8 @@ def serve(state, provider):
             identity.acquire(provider, project, alias)
         try:
             participant = store.join(provider, alias, checkout, native_id)
+            if provider == "deepseek":
+                joined_thread = native_id
             claude_needs_confirmation = False
         except Exception:
             if participant is None:
