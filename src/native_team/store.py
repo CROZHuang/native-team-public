@@ -16,7 +16,7 @@ CLIENT_LABELS = {
     "agy": "agy",
     "claude": "Claude Code",
     "dsh": "DeepSeek Harness",
-    "deepseek": "DeepSeek (Codex CLI)",
+    "deepseek": "Codex CLI (API key)",
 }
 # What Native Team relies on for each client; model metadata is kept apart and shown only
 # when verified. identity: how a conversation holds its alias ("native_id" = a thread or
@@ -36,6 +36,65 @@ CLIENT_CAPABILITIES = {
     "deepseek": {"identity": "native_id", "wake": "manual", "resume": False, "subscription": "none"},
 }
 UNKNOWN_CLIENT = {"identity": "unknown", "wake": "manual", "resume": False, "subscription": "none"}
+# The model family a connection declares in its MCP config (`native-team mcp --model-provider`,
+# decision a39903cc). It picks the member's mascot and label on the workbench and nothing else:
+# identity, wake, resume and quota always follow the client kind above. A declaration is a
+# configuration statement by whoever set the client up, never proof of the model a session runs.
+MODEL_PROVIDERS = (
+    "openai", "anthropic", "google", "deepseek", "qwen", "kimi", "glm", "minimax", "xai", "relay",
+)
+DEFAULT_MODEL_PROVIDER = {
+    "codex": "openai", "claude": "anthropic", "agy": "google", "dsh": "deepseek", "deepseek": "deepseek",
+}
+# Only a client that already has no monitor wake, no resume and no quota source may declare a
+# family other than its default, so no capability ever depends on the declaration (older code
+# that ignores it then treats the member exactly as this code does). Allowing another client
+# needs per-member effective capabilities and is a separate decision.
+OPEN_MODEL_PROVIDER_CLIENTS = frozenset({"deepseek"})
+
+
+def check_model_provider(client, model_provider):
+    """Refuse an unknown family or one this client kind may not declare; None means no flag."""
+    if model_provider is None:
+        return None
+    if model_provider not in MODEL_PROVIDERS:
+        raise TeamError(
+            f"Unknown model provider {model_provider!r}; choose one of: {', '.join(MODEL_PROVIDERS)}"
+        )
+    if client not in OPEN_MODEL_PROVIDER_CLIENTS and model_provider != DEFAULT_MODEL_PROVIDER.get(client):
+        default = DEFAULT_MODEL_PROVIDER.get(client)
+        raise TeamError(
+            f"{CLIENT_LABELS.get(client, client)} can only declare --model-provider {default}: its wake-ups, "
+            "resume and quota readings belong to that family. To run another family's models, use "
+            "--client deepseek in a Codex home of its own (an API key; manual inbox, no quota reading)."
+            if default
+            else f"{client} cannot declare a model provider"
+        )
+    return model_provider
+
+
+def has_model_providers(db):
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='member_model_providers'"
+        ).fetchone()
+        is not None
+    )
+
+
+def model_provider_view(db, member_id, client):
+    """{value, declared, default} for one member: its binding, else the client's default family."""
+    default = DEFAULT_MODEL_PROVIDER.get(client)
+    row = (
+        db.execute(
+            "SELECT provider FROM member_model_providers WHERE member_id=?", (member_id,)
+        ).fetchone()
+        if has_model_providers(db)
+        else None
+    )
+    if row is None:
+        return {"value": default, "declared": False, "default": default}
+    return {"value": row[0], "declared": True, "default": default}
 
 
 def client_capabilities(provider):
@@ -291,13 +350,63 @@ class Store:
         ):
             raise TeamError("Use claude-pathology for the approved pathology project")
 
-    def join(self, provider, alias, project, native_id=None):
+    @staticmethod
+    def _bind_model_provider(db, member_id, client, model_provider, *, new):
+        """Record or check the member's declared family inside the join's own transaction.
+
+        A declaration binds the member: the same value again changes nothing, and a join
+        without the flag or with another value is refused, so a plain reconnect never moves a
+        member to another family. Any later failure in the join rolls this back with it.
+        """
+        modern = has_model_providers(db)
+        bound = (
+            db.execute(
+                "SELECT provider FROM member_model_providers WHERE member_id=?", (member_id,)
+            ).fetchone()
+            if modern
+            else None
+        )
+        change = (
+            "To run another family, start a new conversation and join it under a new alias."
+        )
+        if bound is not None:
+            if model_provider == bound[0]:
+                return
+            raise TeamError(
+                f"This member is declared as model provider {bound[0]!r}. Reconnect with "
+                f"--model-provider {bound[0]} in its MCP configuration. {change}"
+                if model_provider is None
+                else f"This member is declared as model provider {bound[0]!r}, not "
+                f"{model_provider!r}. Restore --model-provider {bound[0]} in its MCP configuration. {change}"
+            )
+        if model_provider is None:
+            return
+        if not modern:
+            # Never fall back to the default family when the configuration asked for one.
+            raise TeamError(
+                "This ledger cannot record a model provider yet; run `native-team migrate`, "
+                "then reconnect this MCP server"
+            )
+        if not new and model_provider != DEFAULT_MODEL_PROVIDER.get(client):
+            raise TeamError(
+                f"This member joined without a model provider (shown as "
+                f"{DEFAULT_MODEL_PROVIDER.get(client)!r}). Remove --model-provider or set it to "
+                f"{DEFAULT_MODEL_PROVIDER.get(client)}. {change}"
+            )
+        now = time.time()
+        db.execute(
+            "INSERT INTO member_model_providers(member_id,provider,source,created,updated) VALUES(?,?,?,?,?)",
+            (member_id, model_provider, "config", now, now),
+        )
+
+    def join(self, provider, alias, project, native_id=None, model_provider=None):
         if provider not in CLIENT_PROVIDERS or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", alias
         ):
             raise TeamError(
                 "Choose a supported provider and a short alphanumeric alias"
             )
+        check_model_provider(provider, model_provider)
         checkout = Path(project).expanduser().resolve()
         project = checkouts.project_path(self.state, checkout)
         if not checkout.is_dir() or any(
@@ -366,6 +475,7 @@ class Store:
                     "INSERT INTO members VALUES(?,?,?,?,?,?)",
                     (member_id, provider, alias, str(project), native_id, time.time()),
                 )
+            self._bind_model_provider(db, member_id, provider, model_provider, new=not prior)
             if checkouts.has_checkouts(db):
                 old = checkouts.location(db, member_id)
                 previous = old.get("checkout", str(project))

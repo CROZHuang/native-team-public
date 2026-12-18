@@ -21,8 +21,10 @@ from .quota_alerts import attach_mcp_quota_alert
 from .checkouts import project_path
 from .store import (
     CLAUDE_ALIASES,
+    DEFAULT_MODEL_PROVIDER,
     Store,
     TeamError,
+    check_model_provider,
     client_capabilities,
     conversation_uuid,
 )
@@ -78,7 +80,10 @@ def _require_dsh_session(state, project, alias):
         raise TeamError(refused)
 
 
-def serve(state, provider):
+def serve(state, provider, model_provider=None):
+    # A family this client may not declare stops the server before it opens the ledger,
+    # so a misconfigured client never joins under the wrong mascot or capabilities.
+    check_model_provider(provider, model_provider)
     store = Store(state)
     participant = None
     joined_thread = None  # deepseek: the Codex thread this connection joined as
@@ -199,7 +204,7 @@ def serve(state, provider):
         ):
             identity.acquire(provider, project, alias)
         try:
-            participant = store.join(provider, alias, checkout, native_id)
+            participant = store.join(provider, alias, checkout, native_id, model_provider)
             if provider == "deepseek":
                 joined_thread = native_id
             claude_needs_confirmation = False
@@ -211,6 +216,12 @@ def serve(state, provider):
             "participant": participant,
             "coordination": store.status(participant["id"], include_closed=False),
             "client": client_capabilities(provider),
+            # What the connection config declared (shown as the mascot); not a model reading.
+            "model_provider": {
+                "value": model_provider or DEFAULT_MODEL_PROVIDER.get(provider),
+                "declared": model_provider is not None,
+                "default": DEFAULT_MODEL_PROVIDER.get(provider),
+            },
         }
         if provider == "codex":
             result["notifications"] = (

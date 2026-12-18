@@ -715,3 +715,73 @@ test("live mascots render distinctive provider parts, stay clear of model labels
     await browser.close();
   }
 });
+
+// A family declared in the connection config (`--model-provider`, decision a39903cc) picks the mascot and
+// label; the client kind keeps quota and wake. An undeclared member and an explicit default look as before.
+test("a declared model family draws its mascot and keeps the client's quota rules", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER });
+  try {
+    const free = { recorded: false, held: false, resume_due: false, status: "ready", posture: "unknown" };
+    const declared = (value, fallback = "deepseek") => ({ value, declared: true, default: fallback });
+    const familyTeam = {
+      id: "family", name: "Families", project: "/sample", purpose: "A sample", state: "active", read_at: 1700000000,
+      members: [
+        { alias: "owl", provider: "deepseek", state: "active", availability: free, model_provider: declared("qwen") },
+        { alias: "hub", provider: "deepseek", state: "active", availability: free, model_provider: declared("relay") },
+        { alias: "whale", provider: "deepseek", state: "active", availability: free },
+        { alias: "cat", provider: "codex", state: "active", availability: free, model_provider: declared("openai", "openai") }
+      ],
+      decisions: pageOf([]), task_counts: {}, tasks: pageOf([]), activity: pageOf([])
+    };
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await context.route("**/*", async route => {
+      const { hostname, pathname } = new URL(route.request().url());
+      assert.equal(hostname, "127.0.0.1");
+      if (pathname === "/config.js") return route.fulfill({ contentType: "text/javascript", body: 'window.nativeTeamMode = "live";' });
+      if (pathname === "/api/teams") return route.fulfill({ json: { teams: [familyTeam], read_at: familyTeam.read_at } });
+      if (pathname === "/api/teams/family") return route.fulfill({ json: familyTeam });
+      if (pathname === "/api/quota") return route.fulfill({ json: { read_at: familyTeam.read_at, providers: {} } });
+      const file = pathname === "/" ? "index.html" : pathname.slice(1);
+      if (!Object.hasOwn(files, file)) return route.fulfill({ status: 404, body: "" });
+      return route.fulfill({ body: await readFile(path.join(assets, file)), contentType: files[file] + "; charset=utf-8" });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto("http://127.0.0.1:31237/?lang=en#family/overview");
+    await page.locator('.member-row[data-id="cat"]').waitFor();
+    const look = async alias => {
+      const row = page.locator(`.member-row[data-id="${alias}"]`);
+      const label = await row.locator(".provider").evaluate(node => node.childNodes[0].textContent.trim());
+      return `${await row.locator(".avatar").getAttribute("data-provider")}:${label}`;
+    };
+    assert.deepEqual(
+      [await look("owl"), await look("hub"), await look("whale"), await look("cat")],
+      ["qwen:Qwen", "other:API relay", "dsh:DeepSeek", "codex:Codex"]
+    );
+    await page.locator('.member-row[data-id="owl"]').click();
+    const detail = await page.locator("#detail-content").textContent();
+    assert.ok(detail.includes("Qwen is declared in the connection config, not read from the model; connected through Codex CLI (API key)."), detail);
+    // No quota policy travels with a declared family, so the drawer makes no claim about weekly limits.
+    assert.ok(detail.includes("Native Team reads no quota for this API connection."), detail);
+    assert.equal(detail.includes("no weekly limit"), false, detail);
+    await page.getByRole("button", { name: "Close details" }).click();
+    await page.locator('.member-row[data-id="whale"]').click();
+    assert.ok((await page.locator("#detail-content").textContent()).includes("This client works through an API key. It has no weekly limit"));
+    await page.getByRole("button", { name: "Close details" }).click();
+    await page.locator('.member-row[data-id="cat"]').click();
+    assert.equal((await page.locator("#detail-content").textContent()).includes("declared in the connection config"), false);
+    await page.getByRole("button", { name: "Close details" }).click();
+    await page.getByRole("tab", { name: "Live view" }).click();
+    await page.locator('.seat[data-seat="hub"] .bot').waitFor();
+    for (const [alias, kind] of [["owl", "qwen"], ["hub", "other"], ["whale", "dsh"], ["cat", "codex"]]) {
+      const seat = page.locator(`.seat[data-seat="${alias}"]`);
+      assert.equal(await seat.getAttribute("data-provider"), kind, alias);
+      assert.equal(await seat.locator(`.bot.bot-${kind}`).count(), 1, alias);
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});

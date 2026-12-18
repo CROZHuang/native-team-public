@@ -5,7 +5,7 @@ import sys
 import time
 
 from .checkouts import project_path
-from .store import CLIENT_PROVIDERS, Store, TeamError
+from .store import CLIENT_PROVIDERS, MODEL_PROVIDERS, Store, TeamError
 
 
 def _monitor_warning(state):
@@ -219,6 +219,12 @@ def main():
     monitor.add_argument("--codex", type=Path, default=Path.home() / ".local/bin/codex")
     mcp = commands.add_parser("mcp")
     mcp.add_argument("--client", choices=CLIENT_PROVIDERS, required=True)
+    mcp.add_argument(
+        "--model-provider",
+        help="Model family this client runs, shown as the member's mascot (decision a39903cc). "
+        "Only --client deepseek may declare a family other than its default; "
+        f"one of: {', '.join(MODEL_PROVIDERS)}",
+    )
     status = commands.add_parser(
         "status", help="Inspect progress without enrolling or waking clients"
     )
@@ -820,7 +826,7 @@ def main():
         elif args.command == "mcp":
             from .mcp_server import serve
 
-            serve(args.state, args.client)
+            serve(args.state, args.client, args.model_provider)
         else:
             if not (args.state / "team.sqlite3").is_file():
                 print("Native Team: no participants have joined yet")

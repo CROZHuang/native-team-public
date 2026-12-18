@@ -39,6 +39,7 @@ PORTABLE_TESTS = (
     "test_dsh_client",
     "test_deepseek_client",
     "test_mascots",
+    "test_model_provider",
 )
 
 

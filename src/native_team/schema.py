@@ -7,7 +7,7 @@ import time
 import uuid
 
 from .checkouts import has_checkouts
-from .store import LedgerTooNew, check_ledger_version
+from .store import LedgerTooNew, check_ledger_version, has_model_providers
 from .store import SCHEMA_VERSION as VERSION  # when (not) to change it: see store.py
 
 __all__ = ["LedgerTooNew", "VERSION", "available", "migrate"]
@@ -64,6 +64,13 @@ MODEL_TABLES = [
     )""",
     "CREATE INDEX IF NOT EXISTS native_model_spans_member ON native_model_spans(member_id, id)",
 ]
+# The model family each member's connection config declared (decision a39903cc). A row exists
+# only for an explicit declaration; no row means the client kind's default family. Older code
+# never reads it, so it changes nothing those processes do.
+MODEL_PROVIDERS_TABLE = """CREATE TABLE member_model_providers (
+    member_id TEXT PRIMARY KEY REFERENCES members(id), provider TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'config', created REAL NOT NULL, updated REAL NOT NULL
+)"""
 RECOVERY_TABLE = """CREATE TABLE native_quota_recovery (
     member_id TEXT PRIMARY KEY REFERENCES members(id), incident TEXT NOT NULL,
     due_at REAL, target TEXT, offered_at REAL, received_at REAL, confirmed_at REAL,
@@ -279,6 +286,7 @@ def migrate(store):
             and has_task_changes(db)
             and has_model_history(db)
             and has_checkouts(db)
+            and has_model_providers(db)
             and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='reset_task_checkout'"
             ).fetchone()
@@ -321,5 +329,7 @@ def migrate(store):
         if not has_model_history(db):
             for statement in MODEL_TABLES:
                 db.execute(statement)
+        if not has_model_providers(db):
+            db.execute(MODEL_PROVIDERS_TABLE)
         db.execute(f"PRAGMA user_version={VERSION}")
     return backup

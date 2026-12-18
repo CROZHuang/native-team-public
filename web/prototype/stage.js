@@ -4,7 +4,7 @@
 // between sessions is drawn between the cards: messages fly, tasks change hands, shared
 // decisions gather in the middle. Everything comes from the same read-only record as the
 // other tabs; card positions and the camera stay in this browser.
-window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, providerKey, availabilityLabel, taskStates }) => {
+window.nativeTeamStage = ({ esc, mascotKey, mascotLabel, memberAvatar, availabilityLabel, taskStates }) => {
   const { t, locale } = window.nativeTeamI18n;
   const NS = "http://www.w3.org/2000/svg";
   const SEAT = { w: 212, h: 86 };
@@ -596,9 +596,9 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, providerKey, ava
       </g>`,
   };
 
-  function botMarkup(provider) {
-    // The mascot kind (app.js providerKey): DeepSeek in Codex CLI shares the DeepSeek whale.
-    const key = providerKey(provider);
+  function botMarkup(key) {
+    // key = app.js mascotKey(member): the declared model family, else the client kind
+    // (DeepSeek in Codex CLI shares the DeepSeek whale). Anything without a shell is the visitor.
     const kind = Object.hasOwn(shells, key) ? key : "other";
     const idle = {
       codex: `<path class="bot-mouth" d="M23 27.3q1.5 2 3 0q1.5 2 3 0"/>`,
@@ -693,12 +693,12 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, providerKey, ava
     const evidenced = (view.item?.workflow?.model_spans?.[member.id] || []).length > 0;
     const note = held
       ? (Number.isFinite(until) && until > 0 ? t("暂停到 {0}", clock(until)) : byQuota ? t("额度受限，暂停中") : t("已暂停"))
-      : (availabilityLabel(member, view.item) || providerLabel(member.provider));
+      : (availabilityLabel(member, view.item) || mascotLabel(member));
     const unread = member.waiting?.unreceived_messages || 0;
-    return `<button type="button" class="seat${held ? " seat-held" : ""}${member.state === "inactive" ? " seat-off" : ""}" data-detail="member" data-id="${esc(member.id)}" data-seat="${esc(member.id)}" data-provider="${esc(providerKey(member.provider))}" data-mood="idle">
-      ${botMarkup(member.provider)}${model || evidenced ? `<span class="seat-model"${model ? ` title="${esc(t("模型：{0}", model))}"` : " hidden"}>${esc(model)}</span>` : ""}
+    return `<button type="button" class="seat${held ? " seat-held" : ""}${member.state === "inactive" ? " seat-off" : ""}" data-detail="member" data-id="${esc(member.id)}" data-seat="${esc(member.id)}" data-provider="${esc(mascotKey(member))}" data-mood="idle">
+      ${botMarkup(mascotKey(member))}${model || evidenced ? `<span class="seat-model"${model ? ` title="${esc(t("模型：{0}", model))}"` : " hidden"}>${esc(model)}</span>` : ""}
       <span class="seat-card">
-        <span class="seat-head">${providerAvatar(member.provider)}<strong class="seat-name">${esc(member.id)}</strong>${unread ? `<span class="seat-unread" title="${esc(t("{0} 条消息还没读", unread))}">${unread}</span>` : ""}</span>
+        <span class="seat-head">${memberAvatar(member)}<strong class="seat-name">${esc(member.id)}</strong>${unread ? `<span class="seat-unread" title="${esc(t("{0} 条消息还没读", unread))}">${unread}</span>` : ""}</span>
         <span class="seat-work">${esc(short(member.current, 80))}</span>
         <span class="seat-foot"><span class="seat-note" title="${esc(note)}">${esc(note)}</span></span>
       </span>

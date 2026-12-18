@@ -1,7 +1,7 @@
 "use strict";
 
 // Rendering uses the same escaping, status vocabulary and drawers as the workbench.
-window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decisionStates, closed, quotaless }) => {
+window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decisionStates, closed, quotaless, declaredLabel }) => {
   const { t } = window.nativeTeamI18n;
   const short = (text, limit) => { const value = String(text || ""); return value.length > limit ? `${value.slice(0, limit - 1)}…` : value; };
   function laneLines(text, columns) {
@@ -133,8 +133,9 @@ window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decis
       const { x, y } = positions.get(member.id);
       const posture = member.availability?.held ? (quotaless(member) ? t("已暂停") : t("冷却")) : member.availability?.posture === "conserve" ? (quotaless(member) ? t("节省用量") : t("节省额度")) : "";
       const status = closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : posture || t("已登记");
-      const full = `${member.id} · ${member.provider} · ${status} · ${member.lane}`;
-      return `<g role="button" tabindex="0" class="workflow-node ${member.state === "inactive" ? "node-inactive" : ""}" data-detail="member" data-id="${esc(member.id)}" aria-label="${esc(full)}" transform="translate(${x} ${y})"><title>${esc(full)}</title><rect width="${nodeWidth}" height="${nodeHeight}" rx="8"/><text class="node-alias" x="14" y="29">${esc(short(member.id, Math.floor((nodeWidth - 28) / 8)))}</text><text class="node-meta" x="14" y="52">${esc(member.provider)} · ${esc(status)}</text><text class="node-lane">${laneLines(member.lane, (nodeWidth - 28) / 14).map((line, i) => `<tspan x="14" y="${79 + i * 19}">${esc(line)}</tspan>`).join("")}</text></g>`;
+      const family = declaredLabel(member) || member.provider;
+      const full = `${member.id} · ${family} · ${status} · ${member.lane}`;
+      return `<g role="button" tabindex="0" class="workflow-node ${member.state === "inactive" ? "node-inactive" : ""}" data-detail="member" data-id="${esc(member.id)}" aria-label="${esc(full)}" transform="translate(${x} ${y})"><title>${esc(full)}</title><rect width="${nodeWidth}" height="${nodeHeight}" rx="8"/><text class="node-alias" x="14" y="29">${esc(short(member.id, Math.floor((nodeWidth - 28) / 8)))}</text><text class="node-meta" x="14" y="52">${esc(family)} · ${esc(status)}</text><text class="node-lane">${laneLines(member.lane, (nodeWidth - 28) / 14).map((line, i) => `<tspan x="14" y="${79 + i * 19}">${esc(line)}</tspan>`).join("")}</text></g>`;
     }).join("");
     return `<svg class="workflow-graph" viewBox="0 0 ${width} ${height}" role="group" aria-label="${t("成员协作关系，可用 Tab 选择成员、任务流和消息往来")}"><defs><marker id="workflow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9"/></marker></defs>${paths}${nodes}</svg>${count < item.members.length ? `<p class="view-note">${t("图中最多显示 20 位成员；完整名单见工作进展。")}</p>` : ""}`;
   }

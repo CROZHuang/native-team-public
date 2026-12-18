@@ -17,7 +17,7 @@
   const list = (items, className = "detail-list") => `<ul class="${className}">${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`;
   const detailButton = (kind, id, text, className = "text-button") => `<button type="button" class="${className}" data-detail="${esc(kind)}" data-id="${esc(id)}">${esc(text)}</button>`;
   const closed = (item) => ["done", "cancelled"].includes(item.state);
-  const workflow = window.nativeTeamWorkflow({ esc, badge, detailButton, date: source.date, taskStates, decisionStates, closed, quotaless });
+  const workflow = window.nativeTeamWorkflow({ esc, badge, detailButton, date: source.date, taskStates, decisionStates, closed, quotaless, declaredLabel });
   const age = (seconds) => seconds >= 86400 ? t("{0} 天", Math.floor(seconds / 86400)) : seconds >= 3600 ? t("{0} 小时", Math.floor(seconds / 3600)) : seconds >= 60 ? t("{0} 分钟", Math.floor(seconds / 60)) : t("不到 1 分钟");
   const preference = (key, value) => {
     try {
@@ -297,8 +297,9 @@
   // The mascot follows the model family, not the program (owner, 2026-12-16): DeepSeek in Codex CLI
   // ("deepseek") is drawn as the same DeepSeek whale as DeepSeek Harness ("dsh"), under its own label.
   // agy keeps its own mascot whatever model it runs.
-  // Qwen, Kimi, GLM, MiniMax and Grok have mascots ready (owner, 2026-12-18) but no way to join yet: each
-  // needs its own client kind first (as "deepseek" did). Any other provider is drawn as the visitor.
+  // Qwen, Kimi, GLM, MiniMax and Grok (owner, 2026-12-18) appear through a declared model family
+  // (mascotKey below); the names here only cover a client kind of that name from a newer ledger.
+  // Any other provider is drawn as the visitor.
   const awaitingJoin = new Set(["qwen", "kimi", "glm", "minimax", "grok"]);
   const providerKey = (provider) => {
     const value = String(provider || "").toLowerCase();
@@ -307,6 +308,39 @@
   };
   const providerLabel = (provider) => String(provider || "").toLowerCase() === "deepseek" ? "DeepSeek"
     : ({ codex: "Codex", claude: "Claude", agy: "agy", dsh: "DeepSeek Harness", qwen: "Qwen", kimi: "Kimi", glm: "GLM", minimax: "MiniMax", grok: "Grok" }[providerKey(provider)] || String(provider || ""));
+  // The family a member's connection config declares (`--model-provider`, decision a39903cc) picks its
+  // mascot and label. The client kind in member.provider still decides quota, wake and resume, so
+  // quotaless() and windowHorizon() keep reading member.provider. A snapshot without the field, or a
+  // declaration equal to the client's default family, looks exactly as before. "relay" (an API relay that
+  // serves several families) is the visitor, labelled 中转站; an unknown family is the visitor under its name.
+  const familyMascots = { openai: "codex", anthropic: "claude", google: "agy", deepseek: "dsh", qwen: "qwen", kimi: "kimi", glm: "glm", minimax: "minimax", xai: "grok" };
+  const familyLabels = { openai: "OpenAI", anthropic: "Anthropic", google: "Google", deepseek: "DeepSeek", qwen: "Qwen", kimi: "Kimi", glm: "GLM", minimax: "MiniMax", xai: "xAI" };
+  function declaredFamily(member) {
+    const declared = member?.model_provider;
+    if (!declared || declared.declared !== true || typeof declared.value !== "string") return "";
+    const value = declared.value.toLowerCase();
+    return value === String(declared.default || "").toLowerCase() ? "" : value;
+  }
+  function mascotKey(member) {
+    const family = declaredFamily(member);
+    if (!family) return providerKey(member?.provider);
+    return Object.hasOwn(familyMascots, family) ? familyMascots[family] : "other";
+  }
+  function mascotLabel(member) {
+    const family = declaredFamily(member);
+    if (!family) return providerLabel(member?.provider);
+    return family === "relay" ? t("中转站") : Object.hasOwn(familyLabels, family) ? familyLabels[family] : family;
+  }
+  // Only a declared family; "" keeps a caller's own wording for every other member.
+  function declaredLabel(member) {
+    return declaredFamily(member) ? mascotLabel(member) : "";
+  }
+  // Where a declared family came from: a configuration statement, never a model reading.
+  function declarationNote(member) {
+    if (!declaredFamily(member)) return "";
+    const via = String(member?.provider || "").toLowerCase() === "deepseek" ? "Codex CLI (API key)" : providerLabel(member?.provider);
+    return `<p class="detail-note">${esc(t("{0} 由接入配置声明，不是模型读数；经 {1} 接入。", mascotLabel(member), via))}</p>`;
+  }
   // DeepSeek (DeepSeek Harness, or DeepSeek in Codex CLI) works through an API key and has no weekly
   // limit (owner, 2026-12-15), so it has no quota source (store.py: subscription "none"). What its member records (a pause, or that it is
   // conserving) is the member's own note, never a quota state, so it stays out of every quota label,
@@ -315,7 +349,12 @@
     return providerKey(member?.provider) === "dsh";
   }
   function providerAvatar(provider) {
-    const key = providerKey(provider);
+    return avatarMarkup(providerKey(provider), providerLabel(provider));
+  }
+  function memberAvatar(member) {
+    return avatarMarkup(mascotKey(member), mascotLabel(member));
+  }
+  function avatarMarkup(key, label) {
     const icons = {
       agy: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 2.4C10.55 6.85 13.15 9.45 17.6 10C13.15 10.55 10.55 13.15 10 17.6C9.45 13.15 6.85 10.55 2.4 10C6.85 9.45 9.45 6.85 10 2.4Z" fill="currentColor" stroke="none"/></svg>',
       claude: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 3.2v13.6M3.2 10h13.6M5.2 5.2l9.6 9.6M14.8 5.2l-9.6 9.6" stroke-width="1.85"/></svg>',
@@ -328,8 +367,8 @@
       // The whale keeps its own two colours (accepted T2 art, whale-avatar.svg).
       dsh: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M18.2 11.4C18.2 7.4 15.1 5.4 11.4 5.4C8.4 5.4 6.5 7.4 5.7 10.1C4.4 8.2 3.3 7.2 2.1 7.6C1.3 7.9 1.5 9.6 3.1 10.9C1.6 11.9 1.4 13.7 2.4 14.3C3.5 14.9 4.7 13.8 5.9 13.2C7.1 15.1 9.4 16 12.6 16C16.1 16 18.2 14.3 18.2 11.4Z" fill="#7DD3FC" stroke="#0B3B60" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.6 13.5Q12.8 14.1 17.5 12.6C17 14.7 15.2 15.7 12.5 15.7C9.9 15.7 8.4 15 7.6 13.5Z" fill="#FFFFFF" stroke="none"/><path d="M7.6 13.5Q12.8 14.1 17.5 12.6" fill="none" stroke="#0B3B60" stroke-width="0.95" stroke-linecap="round"/><path d="M18.2 11.4C18.2 7.4 15.1 5.4 11.4 5.4C8.4 5.4 6.5 7.4 5.7 10.1C4.4 8.2 3.3 7.2 2.1 7.6C1.3 7.9 1.5 9.6 3.1 10.9C1.6 11.9 1.4 13.7 2.4 14.3C3.5 14.9 4.7 13.8 5.9 13.2C7.1 15.1 9.4 16 12.6 16C16.1 16 18.2 14.3 18.2 11.4Z" fill="none" stroke="#0B3B60" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><circle cx="14.1" cy="9.8" r="1.15" fill="#0B3B60"/></svg>',
     };
-    const glyph = icons[key] || esc((String(provider || "?").trim()[0] || "?").toUpperCase());
-    return `<span class="avatar avatar-${key}" data-provider="${key}" title="${esc(providerLabel(provider))}">${glyph}</span>`;
+    const glyph = icons[key] || esc((String(label || "?").trim()[0] || "?").toUpperCase());
+    return `<span class="avatar avatar-${key}" data-provider="${key}" title="${esc(label)}">${glyph}</span>`;
   }
 
   function windowHorizon(provider, window, observedAt) {
@@ -417,7 +456,7 @@
       const alertLabel = !closed(item) ? availabilityLabel(member, item) : "";
       return `
       <button class="member-row" type="button" data-detail="member" data-id="${esc(member.id)}">
-        <span class="member-identity">${providerAvatar(member.provider)}<span><strong>${esc(member.id)}</strong><span class="provider">${esc(providerLabel(member.provider))}${memberModel(member) ? `<span class="member-model" title="${esc(t("模型：{0}", memberModel(member)))}">${esc(memberModel(member))}</span>` : ""}<span>${closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : t("已登记")}</span></span></span></span>
+        <span class="member-identity">${memberAvatar(member)}<span><strong>${esc(member.id)}</strong><span class="provider">${esc(mascotLabel(member))}${memberModel(member) ? `<span class="member-model" title="${esc(t("模型：{0}", memberModel(member)))}">${esc(memberModel(member))}</span>` : ""}<span>${closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : t("已登记")}</span></span></span></span>
         <span class="member-work"><strong>${esc(member.lane)}</strong><span>${esc(member.current)}</span>${alertLabel ? `<span class="availability-label">${esc(alertLabel)}</span>` : ""}</span>
         <span class="member-next"><span class="field-label">${t("下一步")}</span><span>${esc(member.next)}</span><span class="report-time">${t("记录于 {0}", esc(member.reported))}</span>${!closed(item) && waitingLines(member).length ? `<span class="waiting-label">${esc(waitingLines(member).join(t("；")))}</span>` : ""}</span>
       </button>`;
@@ -448,8 +487,9 @@
     const statusBlock = alert
       ? `<p>${esc(alert.label)}</p>${value?.reason ? `<p>${esc(value.recorded_by === "native quota monitor" ? t(value.reason) : value.reason)}</p>` : ""}<p class="view-note">${value?.recorded ? t("记录于 {0} · {1}。", esc(source.date(value.updated)), esc(value.recorded_by)) : ""}${origin}</p>`
       // DeepSeek Harness has no quota at all (API key, no weekly limit), so the absence of an
-      // alert must not read as a checked, healthy quota.
-      : `<p class="muted">${quotaless(member) ? t("这个客户端通过 API key 工作，没有周额度，也不提供额度读数；这里只显示成员登记的暂停或节省。") : t("当前无额度预警，正常协作中。")}</p>`;
+      // alert must not read as a checked, healthy quota. A declared family other than DeepSeek (a relay,
+      // or another vendor's API) carries no known quota policy, so it gets no "no weekly limit" promise.
+      : `<p class="muted">${quotaless(member) ? (declaredFamily(member) && declaredFamily(member) !== "deepseek" ? t("Native Team 不读取这个 API 接入的额度；这里只显示成员登记的暂停或节省。") : t("这个客户端通过 API key 工作，没有周额度，也不提供额度读数；这里只显示成员登记的暂停或节省。")) : t("当前无额度预警，正常协作中。")}</p>`;
     return `<section><h3>${quotaless(member) ? t("成员登记的状态") : t("额度预警状态")}</h3>${statusBlock}</section><section><h3>${t("等待情况")}</h3>${waitingLines(member).length ? list(waitingLines(member)) : `<p class="muted">${t("未记录待读取的重要消息或待接手、待评审任务。")}</p>`}<p class="view-note">${t("时长按本页读取时刻计算。任务等待不代表消息尚未读取；刷新可更新记录。")}</p></section>`;
   }
 
@@ -568,7 +608,7 @@
       <section class="memory-sources"><h3>${t("成果与依据")}</h3>${source.live ? (memory.taskIds.length ? `<div class="memory-evidence-links">${memory.taskIds.map((id) => detailButton("task", id, item.tasks.find((task) => task.id === id).title, "outline-button")).join("")}</div>` : `<p class="muted">${t("已加载记录中尚无已验收任务。")}</p>`) : list(memory.evidence, "memory-list")}<p class="view-note">${source.live ? t("来源为已有共享工作板、决定和任务证据；未生成 AI 总结。更早的任务可在“任务与评审”中继续加载。") : t("当前均为示例条目。真实接入后，这里应指向可检查的共享成果。")}</p></section>`;
   }
 
-  const stage = window.nativeTeamStage({ esc, providerAvatar, providerLabel, providerKey, availabilityLabel, taskStates });
+  const stage = window.nativeTeamStage({ esc, mascotKey, mascotLabel, memberAvatar, availabilityLabel, taskStates });
 
   function renderPanel() {
     preserveView(renderPanelContents);
@@ -679,7 +719,7 @@
       const member = item.members.find((entry) => entry.id === id);
       if (!member) return;
       title = member.id; label = t("成员主线");
-      body = `<p class="detail-lead">${esc(providerLabel(member.provider))} · ${esc(member.lane)}</p>${memberModelLine(member, item)}<p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => w.alias + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
+      body = `<p class="detail-lead">${esc(mascotLabel(member))} · ${esc(member.lane)}</p>${declarationNote(member)}${memberModelLine(member, item)}<p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => w.alias + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
     } else if (kind === "decision") {
       const decision = item.decisions.find((entry) => entry.id === id);
       if (!decision) return;

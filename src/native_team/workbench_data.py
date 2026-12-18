@@ -11,7 +11,13 @@ from . import checkouts
 from .inspection import readonly_snapshot
 from .monitor import summary as monitor_summary
 from .schema import available, has_availability
-from .store import CLIENT_PROVIDERS, LedgerTooNew, TeamError, client_capabilities
+from .store import (
+    CLIENT_PROVIDERS,
+    LedgerTooNew,
+    TeamError,
+    client_capabilities,
+    model_provider_view,
+)
 from .availability import member_progress
 from .workbench_workflow import trusted_models, workflow_history
 from .quota_collector import collector_status
@@ -318,6 +324,9 @@ def team_detail(state, identity):
                 pass  # no local process table: the page says nothing about waits
         for member in result["members"]:
             actor = member.pop("member_id")
+            # The family its connection config declared picks the mascot; capabilities stay
+            # with the client kind in "provider" (decision a39903cc).
+            member["model_provider"] = model_provider_view(db, actor, member["provider"])
             member.update(
                 checkouts.member_view(
                     db,

@@ -57,7 +57,7 @@ class CapabilityAndEnrollmentTests(DeepSeekFixture):
             client_capabilities("deepseek"),
             {
                 "provider": "deepseek",
-                "label": "DeepSeek (Codex CLI)",
+                "label": "Codex CLI (API key)",
                 "identity": "native_id",
                 "wake": "manual",
                 "resume": False,
@@ -110,7 +110,7 @@ class CapabilityAndEnrollmentTests(DeepSeekFixture):
             timeout=30,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("DeepSeek (Codex CLI) reads its inbox manually", result.stdout + result.stderr)
+        self.assertIn("Codex CLI (API key) reads its inbox manually", result.stdout + result.stderr)
 
 
 class NoQuotaTests(DeepSeekFixture):
@@ -253,11 +253,14 @@ class WorkbenchPageTests(unittest.TestCase):
         self.assertIn('return providerKey(member?.provider) === "dsh";', self.app)
 
     def test_the_stage_uses_the_mascot_key_for_the_bot_and_the_seat(self):
-        self.assertIn("providerKey, availabilityLabel, taskStates })", self.app)
-        self.assertIn("({ esc, providerAvatar, providerLabel, providerKey, availabilityLabel, taskStates }) =>", self.stage)
-        bot = self.stage.split("function botMarkup(provider) {", 1)[1].split("\n    const kind", 1)[0]
-        self.assertIn("const key = providerKey(provider);", bot)
-        self.assertIn('data-provider="${esc(providerKey(member.provider))}"', self.stage)
+        # mascotKey: the declared model family, else providerKey of the client kind (a39903cc).
+        self.assertIn("mascotKey, mascotLabel, memberAvatar, availabilityLabel, taskStates })", self.app)
+        self.assertIn("({ esc, mascotKey, mascotLabel, memberAvatar, availabilityLabel, taskStates }) =>", self.stage)
+        fallback = self.app.split("function mascotKey(member) {", 1)[1].split("\n  }", 1)[0]
+        self.assertIn("if (!family) return providerKey(member?.provider);", fallback)
+        self.assertIn("function botMarkup(key) {", self.stage)
+        self.assertIn('data-provider="${esc(mascotKey(member))}"', self.stage)
+        self.assertIn("${botMarkup(mascotKey(member))}", self.stage)
         # The page still never names a model it has not verified.
         self.assertNotIn("deepseek-", (self.stage + self.app).lower())
 
@@ -302,7 +305,8 @@ class DeepSeekConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(joined.isError, self.text(joined))
                 body = joined.structuredContent or json.loads(joined.content[0].text)
                 self.assertEqual(body["participant"]["provider"], "deepseek")
-                self.assertEqual(body["client"]["label"], "DeepSeek (Codex CLI)")
+                self.assertEqual(body["client"]["label"], "Codex CLI (API key)")
+                self.assertEqual(body["model_provider"], {"value": "deepseek", "declared": False, "default": "deepseek"})
                 self.assertEqual(body["client"]["wake"], "manual")
                 self.assertIn("manual inbox", body["notifications"])
                 self.assertNotIn("recovery_setup", body)
