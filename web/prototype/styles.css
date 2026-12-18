@@ -831,3 +831,67 @@ path.bot-lens { stroke-width: 2.6; }
 }
 /* Reduced motion: the existing .bot rule stops every animation, so the whale holds still and the
    working spout stays as a still picture (opacity 1, no transform), as in the accepted art. */
+
+/* ---- Families that may join later (owner, 2026-12-18): Qwen owl, Kimi moon rabbit, GLM black chameleon,
+   MiniMax hermit crab, Grok silver Martian, and the visitor for everyone else. Original art, no vendor logos.
+   GLM and xAI are both black-and-white brands: GLM takes black, xAI takes silver (owner's picks). */
+.seat[data-provider="qwen"] { --provider: #6b4ee0; }
+.seat[data-provider="kimi"] { --provider: #30367f; }
+.seat[data-provider="glm"] { --provider: #16171b; }
+.seat[data-provider="minimax"] { --provider: #dc4b77; }
+/* The silver strip gets a dark 1px edge so it stays visible on the paper, as the whale's does. */
+.seat[data-provider="grok"] { --provider: #a4aebe; }
+.seat[data-provider="grok"] .seat-card::before { box-shadow: inset -1px 0 0 #2b2f38; }
+.avatar-qwen, .stage .seat .avatar-qwen { background: #efeaff; color: #5a3bc8; }
+.avatar-kimi, .stage .seat .avatar-kimi { background: #ebecf7; color: #2b3170; }
+.avatar-glm, .stage .seat .avatar-glm { background: #16171b; color: #f4f6fb; }
+.avatar-minimax, .stage .seat .avatar-minimax { background: #fdebf0; color: #ad2a57; }
+.avatar-grok, .stage .seat .avatar-grok { background: #eceef2; color: #22252c; }
+:root[data-theme="dark"] .avatar-qwen { background: #33285e; color: #cdbfff; }
+:root[data-theme="dark"] .avatar-kimi { background: #262a55; color: #fff0b8; }
+:root[data-theme="dark"] .avatar-glm { background: #16171b; color: #f4f6fb; box-shadow: inset 0 0 0 1px rgba(244, 246, 251, .28); }
+:root[data-theme="dark"] .avatar-minimax { background: #4a1f2e; color: #ffb3c6; }
+:root[data-theme="dark"] .avatar-grok { background: #2a2e37; color: #e6e9ef; }
+/* Seat cards stay on light paper in both themes (same order trick as the whale). */
+:root[data-theme="dark"] .stage .seat .avatar-qwen { background: #efeaff; color: #5a3bc8; }
+:root[data-theme="dark"] .stage .seat .avatar-kimi { background: #ebecf7; color: #2b3170; }
+:root[data-theme="dark"] .stage .seat .avatar-glm { background: #16171b; color: #f4f6fb; box-shadow: none; }
+:root[data-theme="dark"] .stage .seat .avatar-minimax { background: #fdebf0; color: #ad2a57; }
+:root[data-theme="dark"] .stage .seat .avatar-grok { background: #eceef2; color: #22252c; }
+
+.bot-qwen { --bot-ink: #2a1a5e; --bot-glow: #2a1a5e; --bot-paw: #f1b43c; --bot-pad: #ffe6a6; --bot-lens: #9a3412; }
+.bot-qwen .bot-rim { stroke: #f0eaff; }
+.bot-qwen .bot-ear { transform-origin: 34px 27px; }
+.bot-qwen .bot-wing { transform-origin: 22px 47px; }
+.bot-qwen .bot-curl { transform-origin: 51px 22px; }
+.seat[data-mood="working"] .bot-qwen .bot-curl { animation: bot-curl 2.4s ease-in-out infinite; }
+.seat[data-mood="review"] .bot-qwen .bot-curl { animation: bot-curl 3.2s ease-in-out infinite; }
+@keyframes bot-curl { 0%, 100% { transform: rotate(-9deg); } 50% { transform: rotate(9deg); } }
+
+.bot-kimi { --bot-ink: #23264f; --bot-glow: #fff3c4; --bot-paw: #e7e4f4; --bot-pad: #ffc6d8; --bot-lens: #ffd66b; }
+.bot-kimi .bot-rim { stroke: #f5f3ff; }
+.bot-kimi .bot-ear { transform-origin: 38px 28px; }
+.seat[data-mood="working"] .bot-kimi .bot-moon { animation: bot-think 2.4s ease-in-out infinite; }
+
+.bot-glm { --bot-ink: #07080a; --bot-glow: #f4f6fb; --bot-paw: #2b2d34; --bot-pad: #6b7080; --bot-lens: #ffe196; }
+.bot-glm .bot-rim { stroke: #f4f6fb; }
+.bot-glm .bot-tail { transform-origin: 84px 68px; }
+.seat[data-mood="idle"] .bot-glm .bot-tail { animation: bot-tail-sway 4.4s ease-in-out var(--bot-lag, 0s) infinite; }
+.seat.seat-receiving .bot-glm .bot-tail { animation: bot-tail-wag .48s ease-in-out; }
+/* A chameleon changes colour while it works: only the crest shifts, so the family colour stays. */
+.seat[data-mood="working"] .bot-glm .bot-spectrum { animation: bot-spectrum 2.4s linear infinite; }
+@keyframes bot-spectrum { 0% { filter: hue-rotate(0deg); } 100% { filter: hue-rotate(360deg); } }
+
+.bot-minimax { --bot-ink: #4a1426; --bot-glow: #4a1426; --bot-lens: #7c2d12; }
+.bot-minimax .bot-rim { stroke: #fff0f3; }
+.bot-minimax .bot-claw { transform-origin: 21px 57px; }
+.seat[data-mood="working"] .bot-minimax .bot-claw { animation: bot-snip 1.2s ease-in-out infinite; }
+.seat.seat-receiving .bot-minimax .bot-claw { animation: bot-snap .46s ease-in-out; }
+@keyframes bot-snip { 0%, 100% { transform: rotate(0); } 50% { transform: rotate(-7deg); } }
+@keyframes bot-snap { 35% { transform: rotate(-16deg); } 70% { transform: rotate(6deg); } }
+
+.bot-grok { --bot-ink: #14161b; --bot-glow: #14161b; --bot-paw: #2f333c; --bot-pad: #8d96a6; --bot-lens: #9a3412; }
+.bot-grok .bot-rim { stroke: #eef2f8; }
+
+.bot-other { --bot-ink: #28324a; --bot-glow: #28324a; --bot-paw: #909bb2; --bot-pad: #dfe4ee; --bot-lens: #9a3412; }
+.bot-other .bot-rim { stroke: #f4f6fb; }

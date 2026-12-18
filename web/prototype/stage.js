@@ -420,6 +420,22 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, providerKey, ava
     "whale-fin": [["#a5e3fe", 0], ["#7dd3fc", .5], ["#4fb5f2", 1]],
     "whale-belly": [["#ffffff", 0], ["#f4fbff", .6], ["#e2f4ff", 1]],
     "whale-spout": [["#ffffff", 0], ["#d4f2ff", .55], ["#7dd3fc", 1]],
+    // Families that may join later (owner, 2026-12-18). Original art only, never a vendor's logo.
+    "owl-body": ["#ddd2ff", "#a68cff", "#7b5cf0", "#5a3bc8"],
+    "owl-wing": ["#b9a5ff", "#7957e4", "#4c2ea9"],
+    "owl-face": ["#fdfbff", "#f1ebff", "#dccfff"],
+    "moon-fur": ["#ffffff", "#f4f2fb", "#dedaf0", "#bcb6d9"],
+    "moon-night": ["#1a1e4a", "#252a64", "#30367f"],
+    "moon-gold": ["#fff6c9", "#ffd66b", "#efae35"],
+    "ink-skin": ["#50535d", "#2b2d34", "#18191e", "#0d0e11"],
+    "ink-face": ["#3a3d46", "#2a2c33", "#202228"],
+    "crab-shell": ["#ffd3dc", "#ff8fa9", "#ef5a80", "#c23664"],
+    "crab-face": ["#fff6f7", "#ffe3e9", "#ffc9d5"],
+    "conch": ["#fffaf3", "#ffe8d2", "#f8c8a0", "#e5a079"],
+    "silver-head": ["#ffffff", "#f1f4f8", "#d9dee7", "#b4bccb"],
+    "mars-collar-dark": ["#5b616f", "#2f333c", "#1c1e24", "#111216"],
+    "mars-dome": ["#ffffff", "#eef4ff", "#d3e2ff"],
+    "visitor-body": ["#f3f5fa", "#d9dfea", "#b6c0d2", "#909bb2"],
   }).map(([name, colors]) => `<linearGradient id="stage-${name}" x2="0" y2="1">
     ${colors.map((stop, i) => {
       const [color, offset] = Array.isArray(stop) ? stop : [stop, i / (colors.length - 1)];
@@ -495,9 +511,89 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, providerKey, ava
       <path d="M77.5 64C85.5 62.5 94 66 93 72C92 76.5 84 76.6 77 72.6Z" fill="url(#stage-whale-fin)"/>
       <path d="M81.5 68Q86.5 68 89 70.4" fill="none" stroke="#e6f7ff" stroke-width="1.9"/>
       </g>`,
-    other: `<path d="M52 24V12"/><circle class="bot-orb" cx="52" cy="11" r="4.4" fill="#e7eefb"/>
-      <rect x="19" y="24" width="66" height="53" rx="22" fill="#6e7f9e"/>
-      <rect x="27" y="36" width="50" height="30" rx="15" fill="#131e38" stroke="none"/>`,
+    // Qwen owl (千问, the one who asks): ear tufts, a heart-shaped face disc, a curl of a feather on top.
+    qwen: `${paired(`<g class="bot-ear">
+        ${edged("M31 30C23 26 15 20 9 12C19 11.5 31 15 42 23Z", "owl-wing")}
+        <path d="M27 23.5Q20 20 15 15" fill="none" stroke="#e6ddff" stroke-width="2.2"/>
+      </g>
+      <g class="bot-wing">${edged("M21 45C12 49 8 61 11 70C13 76 19 78 24 75Z", "owl-wing")}
+        <path d="M15 56Q14 63 16 69" fill="none" stroke="#cdbdff" stroke-width="2"/></g>`)}
+      ${edged("M16 50C16 30 32 21 52 21C72 21 88 30 88 50V58C88 72 74 79 52 79C30 79 16 72 16 58Z", "owl-body")}
+      <path d="M28 30Q38 24 49 23.5" fill="none" stroke="#efe9ff" stroke-width="2.8"/>
+      <path d="M52 36C45 30 27 31 24.5 45C22 59 34 70 52 70C70 70 82 59 79.5 45C77 31 59 30 52 36Z" fill="url(#stage-owl-face)" stroke-width="2.6"/>
+      <path d="M45 74.5l3.5 2.6 3.5-2.6 3.5 2.6 3.5-2.6" fill="none" stroke="#d9ccff" stroke-width="1.8"/>
+      ${paired(`<ellipse class="bot-cheek" cx="31" cy="58.5" rx="4.2" ry="2.3" fill="#f7a8d0" stroke="none"/>`)}
+      <g class="bot-curl">
+        <path class="bot-rim" d="M51 22C48 15 50 9.5 55.5 9.5C61 9.5 62.5 16 57.5 18.5" stroke-width="8"/>
+        <path d="M51 22C48 15 50 9.5 55.5 9.5C61 9.5 62.5 16 57.5 18.5" fill="none" stroke="var(--bot-ink)" stroke-width="5.8"/>
+        <path d="M51 22C48 15 50 9.5 55.5 9.5C61 9.5 62.5 16 57.5 18.5" fill="none" stroke="#c4b2ff" stroke-width="2.6"/>
+      </g>`,
+    // Kimi moon rabbit (月之暗面, the dark side of the moon): moon-white fur, a night-sky face, a gold crescent.
+    kimi: `${paired(`<g class="bot-ear">
+        ${edged("M34 30C26 20 20 7 25 3C30 -1 40 10 44 26Z", "moon-fur")}
+        <path d="M34.5 24C29.5 17 26.5 9 28 7C30 5.5 36 13 39 23Z" fill="#ffc6d8" stroke="none"/>
+      </g>`)}
+      ${edged("M14 50C14 33 30 24 52 24C74 24 90 33 90 50V58C90 73 75 79 52 79C29 79 14 73 14 58Z", "moon-fur")}
+      <path d="M26 33Q35 27 46 26.5" fill="none" stroke="#ffffff" stroke-width="2.8"/>
+      <path d="M24 53C24 41 36 35 52 35S80 41 80 53S68 70 52 70S24 65 24 53Z" fill="url(#stage-moon-night)"/>
+      <path d="M30.5 42h.1M74 63h.1M71 41.5h.1" fill="none" stroke="#fff3c4" stroke-width="1.9" opacity=".8"/>
+      <path class="bot-moon" d="M53 24.6A5.4 5.4 0 1 0 57.6 32.4A4.2 4.2 0 0 1 53 24.6Z" fill="url(#stage-moon-gold)" stroke-width="1.8"/>
+      ${paired(`<ellipse class="bot-cheek" cx="31" cy="59" rx="4" ry="2.3" fill="#ff9fbf" stroke="none"/>`)}`,
+    // GLM chameleon (智谱, a spectrum), black like GLM's logo (owner's pick): a crest of four colours, a curled tail.
+    glm: `<g class="bot-tail">
+        <path class="bot-rim" d="M84 69C93 71 105 65.5 106 55C107 46 99.5 41.5 94.5 44.5C90 47.5 91 54.5 96 55.5C99.5 56 101.5 52.5 99.5 50.5" stroke-width="11.5"/>
+        <path d="M84 69C93 71 105 65.5 106 55C107 46 99.5 41.5 94.5 44.5C90 47.5 91 54.5 96 55.5C99.5 56 101.5 52.5 99.5 50.5" fill="none" stroke="var(--bot-ink)" stroke-width="8.6"/>
+        <path d="M84 69C93 71 105 65.5 106 55C107 46 99.5 41.5 94.5 44.5C90 47.5 91 54.5 96 55.5C99.5 56 101.5 52.5 99.5 50.5" fill="none" stroke="#3a3d46" stroke-width="4.6"/>
+      </g>
+      <g class="bot-spectrum">
+        <path class="bot-rim" d="M31 31C29 22 33 17 38 17C42 17 44 21 44 26M42 26C41 16 45 11 50 11C55 11 58 16 57 24M55 24C56 16 60 12 65 13C70 14 72 20 69 28M67 28C70 22 75 21 78 24C80 27 78 31 74 35"/>
+        <path d="M30.5 31C29 22 33 17 38 17C42.5 17 45 21.5 44.5 27Z" fill="#ff7f73"/>
+        <path d="M42 27C41 16 45 11 50 11C55 11 58 16 57.5 25Z" fill="#ffc83d"/>
+        <path d="M55.5 25C56 16 60 12 65 13C70 14 72.5 20 69.5 29Z" fill="#3fc1ff"/>
+        <path d="M67.5 29C70 22 75 21 78 24C80.5 27 78.5 31.5 74 35.5Z" fill="#a58bff"/>
+      </g>
+      ${edged("M14 55C14 39 30 28 52 28C74 28 90 39 90 55V60C90 73 76 79 52 79C28 79 14 73 14 60Z", "ink-skin")}
+      <path d="M26 37Q35 31 46 30" fill="none" stroke="#6b7080" stroke-width="2.8"/>
+      <path d="M26 51C26 41 38 35 52 35S78 41 78 51S68 70 52 70S26 61 26 51Z" fill="url(#stage-ink-face)" stroke="none"/>
+      <path d="M20.5 62h.1M84 47h.1M82.5 56h.1M19.5 50.5h.1" fill="none" stroke="#c9cdd8" stroke-width="2.6"/>
+      ${paired(`<ellipse class="bot-cheek" cx="31" cy="58.5" rx="4.2" ry="2.3" fill="#e58aa6" stroke="none"/>`)}`,
+    // MiniMax hermit crab carrying a conch (海螺): rose shell, pearl conch, two claws, little legs.
+    minimax: `<g class="bot-conch">
+        ${edged("M31 15L23.5 7.5Q22 6.5 22.5 8.5L25 19Z", "conch")}
+        ${edged("M24 30C24 15 35 8 48 8C62 8 72 18 72 31C72 44 61 50 48 50C35 50 24 44 24 30Z", "conch")}
+        <path d="M49 29.5C49 27 52.5 26.5 53.5 29C54.5 32.5 50.5 35 47 33.5C42.5 31.5 43 25 47.5 23C53.5 20.5 60 25 59.5 31.5C59 39 50 42.5 43.5 39.5C35.5 36 35 25 40 19.5" fill="none" stroke="#c97f5b" stroke-width="2.5"/>
+        <path d="M33 16Q39 11.5 46 11" fill="none" stroke="#fffaf3" stroke-width="2.6"/>
+      </g>
+      ${paired(`<path d="M28 73L21 80.5M34.5 76L30.5 84" fill="none" stroke-width="3.4"/>
+      <g class="bot-claw">
+        ${edged("M22 60C13 62 6 58 5 51C4 46 7.5 43 11.5 44.5L13.5 50L16 45.5C20 46.5 23.5 53 22 60Z", "crab-shell")}
+      </g>`)}
+      ${edged("M19 57C19 42 32 34 52 34C72 34 85 42 85 57V60C85 72 72 78 52 78C32 78 19 72 19 60Z", "crab-shell")}
+      <path d="M27 51C27 43 38 38 52 38S77 43 77 51S68 69 52 69S27 59 27 51Z" fill="url(#stage-crab-face)" stroke="none"/>
+      <path d="M27 43Q35 37.5 46 37" fill="none" stroke="#ffe3ea" stroke-width="2.6"/>
+      ${paired(`<ellipse class="bot-cheek" cx="32" cy="58.5" rx="4" ry="2.3" fill="#ff7f9f" stroke="none"/>`)}`,
+    // Grok Martian ("grok" is a Martian word in Heinlein's novel), glass helmet. Owner 12-18: GLM takes black,
+    // so xAI keeps its black and white but leads with white: silver head, dark eyes, dark collar and orbs.
+    grok: `<circle class="bot-rim" cx="52" cy="45" r="34"/>
+      <circle cx="52" cy="45" r="34" fill="url(#stage-mars-dome)" fill-opacity=".3" stroke="none"/>
+      ${paired(`<path d="M43 33L37.5 22" fill="none" stroke-width="2.8"/>
+        <circle class="bot-orb" cx="36.5" cy="19.5" r="4.8" fill="url(#stage-mars-collar-dark)" stroke-width="2.4"/>`)}
+      <path d="M24 53C24 39 36 31 52 31C68 31 80 39 80 53C80 66 68 74 52 74C36 74 24 66 24 53Z" fill="url(#stage-silver-head)"/>
+      <path d="M33 40Q40 35 49 34.5" fill="none" stroke="#ffffff" stroke-width="2.4"/>
+      ${edged("M19 71C29 79.5 75 79.5 85 71L86.5 75.5C76 84.5 28 84.5 17.5 75.5Z", "mars-collar-dark")}
+      <circle class="bot-dome" cx="52" cy="45" r="34" fill="none" stroke-width="3"/>
+      <path d="M28 25Q37 15.5 51 13.5M80.5 33Q84 39.5 84.5 46" fill="none" stroke="#ffffff" stroke-width="3" opacity=".85"/>
+      ${paired(`<ellipse class="bot-cheek" cx="32" cy="59.5" rx="4" ry="2.2" fill="#f4a3bb" stroke="none"/>`)}`,
+    // A visitor (any family without its own mascot yet): a soft slate body with a lanyard badge.
+    other: `${edged("M15 58C13 40 28 24 52 24C76 24 91 40 89 58C88 72 75 79 52 79C29 79 16 72 15 58Z", "visitor-body")}
+      <path d="M27 36Q36 29 48 28" fill="none" stroke="#ffffff" stroke-width="2.8"/>
+      ${paired(`<ellipse class="bot-cheek" cx="30" cy="57" rx="4.2" ry="2.3" fill="#f2a7b8" stroke="none"/>`)}
+      <path d="M39 61L47.5 66.5M65 61L56.5 66.5" fill="none" stroke="#5e6c8c" stroke-width="2.4"/>
+      <g class="bot-badge">
+        <rect x="43" y="65.5" width="18" height="13.5" rx="3" fill="#ffffff" stroke-width="2.2"/>
+        <rect x="44.6" y="67.1" width="14.8" height="3.8" rx="1.4" fill="#7c8db0" stroke="none"/>
+        <path d="M47 74.2h10M47 76.6h6" fill="none" stroke="#b6c0d2" stroke-width="1.3"/>
+      </g>`,
   };
 
   function botMarkup(provider) {
@@ -509,14 +605,20 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, providerKey, ava
       claude: `<path class="bot-eye" d="M23.6 27.2q2.4-1.3 4.8 0Q26 31 23.6 27.2"/><path class="bot-mouth" d="M23.2 28.8q1.4 1 2.8-.3q1.4 1.3 2.8.3"/>`,
       agy: `<path class="bot-mouth" d="M24 26.6q2 2 4 0"/>`,
       dsh: `<path class="bot-mouth" d="M23.5 28.2q2.5 2 5 0"/>`,
-      other: `<path class="bot-mouth" d="M23.5 29.4q2.5 1.9 5 0"/>`,
+      qwen: `<path d="M24.5 27.4h3l-1.5 2.1Z" fill="#f6b93b" stroke="var(--bot-ink)" stroke-width=".7" stroke-linejoin="round"/>`,
+      kimi: `<ellipse cx="26" cy="27.5" rx="1.05" ry=".75" fill="#ffb8cf"/><path class="bot-mouth" d="M26 28.2v.8M24.5 29.6q1.5.8 1.5-.6q0 1.4 1.5.6"/>`,
+      glm: `<path class="bot-mouth" d="M22.4 28.2q3.6 2.3 7.2 0"/>`,
+      minimax: `<path class="bot-mouth" d="M23.6 28.3q2.4 2 4.8 0"/>`,
+      grok: `<path class="bot-mouth" d="M24.3 28.6q1.7 1.3 3.4 0"/>`,
+      other: `<path class="bot-mouth" d="M23.5 29.2q2.5 1.9 5 0"/>`,
     }[kind];
-    const gap = { codex: 6.7, claude: 6.75, agy: 5.7, dsh: 6.2, other: 5.5 }[kind];
+    const gap = { codex: 6.7, claude: 6.75, agy: 5.7, dsh: 6.2, qwen: 6, kimi: 6, glm: 6.4, minimax: 6, grok: 5.8, other: 6 }[kind];
     const eyes = [26 - gap, 26 + gap].map((x) => `
       <rect class="bot-eye" x="${x - 2}" y="21.3" width="4" height="6.4" rx="2"/>
       <circle class="bot-spark" cx="${x - .5}" cy="22.9" r=".85"/>`).join("");
-    // Busy dots clear the antenna orb (other) and the whale's working spout (dsh).
-    const dots = { other: -3.2, dsh: -3.0 }[kind] ?? -1.2;
+    // Busy dots clear the whale's working spout (dsh). The sprite floats, the whale swims and the
+    // crab walks on its own legs, so those three have no paws (below).
+    const dots = { dsh: -3.0 }[kind] ?? -1.2;
     return `<span class="bot bot-${kind}" aria-hidden="true">
       <svg class="bot-svg" viewBox="0 0 52 46" focusable="false">
         <ellipse class="bot-shadow" cx="26" cy="41.5" rx="13.5" ry="2.6"/>
@@ -575,7 +677,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, providerKey, ava
             <ellipse class="bot-ring" cx="26" cy="29.6" rx="1.9" ry="2.2"/>
           </g>
         </g>
-        ${kind === "agy" || kind === "dsh" ? "" : `<g class="bot-shell" transform="scale(.5)">${paws}</g>`}
+        ${kind === "agy" || kind === "dsh" || kind === "minimax" ? "" : `<g class="bot-shell" transform="scale(.5)">${paws}</g>`}
       </svg>
     </span>`;
   }

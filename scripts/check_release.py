@@ -38,6 +38,7 @@ PORTABLE_TESTS = (
     "test_per_window_quota",
     "test_dsh_client",
     "test_deepseek_client",
+    "test_mascots",
 )
 
 

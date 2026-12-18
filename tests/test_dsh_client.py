@@ -268,8 +268,10 @@ class WorkbenchPageTests(unittest.TestCase):
         for name in ("whale-body", "whale-fin", "whale-belly", "whale-spout"):
             self.assertIn(f'"{name}": [', self.stage)
         # Busy dots clear the spout; the whale has no cat paws; its idle face has its own spacing.
-        self.assertIn("{ other: -3.2, dsh: -3.0 }", self.stage)
-        self.assertIn('kind === "agy" || kind === "dsh" ? ""', self.stage)
+        # (12-18: the visitor that replaced the antenna robot needs no raised dots, and the hermit
+        # crab walks on its own legs, so it joins the footless kinds.)
+        self.assertIn("{ dsh: -3.0 }", self.stage)
+        self.assertIn('kind === "agy" || kind === "dsh" || kind === "minimax" ? ""', self.stage)
         self.assertIn("dsh: 6.2", self.stage)
 
     def test_page_names_the_client_and_never_guesses(self):

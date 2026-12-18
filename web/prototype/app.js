@@ -297,13 +297,16 @@
   // The mascot follows the model family, not the program (owner, 2026-12-16): DeepSeek in Codex CLI
   // ("deepseek") is drawn as the same DeepSeek whale as DeepSeek Harness ("dsh"), under its own label.
   // agy keeps its own mascot whatever model it runs.
+  // Qwen, Kimi, GLM, MiniMax and Grok have mascots ready (owner, 2026-12-18) but no way to join yet: each
+  // needs its own client kind first (as "deepseek" did). Any other provider is drawn as the visitor.
+  const awaitingJoin = new Set(["qwen", "kimi", "glm", "minimax", "grok"]);
   const providerKey = (provider) => {
     const value = String(provider || "").toLowerCase();
     if (value === "deepseek") return "dsh";
-    return value === "agy" || value === "codex" || value === "claude" || value === "dsh" ? value : "other";
+    return value === "agy" || value === "codex" || value === "claude" || value === "dsh" || awaitingJoin.has(value) ? value : "other";
   };
   const providerLabel = (provider) => String(provider || "").toLowerCase() === "deepseek" ? "DeepSeek"
-    : ({ codex: "Codex", claude: "Claude", agy: "agy", dsh: "DeepSeek Harness" }[providerKey(provider)] || String(provider || ""));
+    : ({ codex: "Codex", claude: "Claude", agy: "agy", dsh: "DeepSeek Harness", qwen: "Qwen", kimi: "Kimi", glm: "GLM", minimax: "MiniMax", grok: "Grok" }[providerKey(provider)] || String(provider || ""));
   // DeepSeek (DeepSeek Harness, or DeepSeek in Codex CLI) works through an API key and has no weekly
   // limit (owner, 2026-12-15), so it has no quota source (store.py: subscription "none"). What its member records (a pause, or that it is
   // conserving) is the member's own note, never a quota state, so it stays out of every quota label,
@@ -317,6 +320,11 @@
       agy: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 2.4C10.55 6.85 13.15 9.45 17.6 10C13.15 10.55 10.55 13.15 10 17.6C9.45 13.15 6.85 10.55 2.4 10C6.85 9.45 9.45 6.85 10 2.4Z" fill="currentColor" stroke="none"/></svg>',
       claude: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M10 3.2v13.6M3.2 10h13.6M5.2 5.2l9.6 9.6M14.8 5.2l-9.6 9.6" stroke-width="1.85"/></svg>',
       codex: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M4.5 6.5 8.8 10l-4.3 3.5M10.4 13.5h5.1" stroke-width="1.95"/></svg>',
+      qwen: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M3.4 5.2Q5 6 6 7.6M16.6 5.2Q15 6 14 7.6"/><circle cx="6.9" cy="11" r="3.1"/><circle cx="13.1" cy="11" r="3.1"/><path d="M9 14.6h2l-1 1.5Z" fill="currentColor" stroke-width="1"/></svg>',
+      kimi: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M12.2 3.1A7.2 7.2 0 1 0 17 14.2 5.7 5.7 0 0 1 12.2 3.1Z" fill="currentColor" stroke="none"/></svg>',
+      glm: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M3.6 15.6C3.6 8.6 8 4.2 12.4 4.2c3 0 4.8 2.1 4.8 4.6 0 2.3-1.6 3.8-3.5 3.8-1.6 0-2.7-1.1-2.7-2.4 0-1.1.8-1.9 1.9-1.9" stroke-width="1.9"/></svg>',
+      minimax: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M5.6 6.4 3 3.4M4.2 11.6C4.2 7.8 7 5.4 10.6 5.4c3.6 0 6.2 2.6 6.2 6s-2.6 5.4-6.2 5.4c-3.6 0-6.4-1.8-6.4-5.2Z"/><path d="M11 11.6c0-.8 1-1 1.3-.3.4.9-.6 1.7-1.6 1.3-1.4-.5-1.2-2.4.2-3 1.8-.7 3.6.8 3.3 2.7"/></svg>',
+      grok: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><circle cx="10" cy="10.6" r="7"/><path d="M6.2 15.2c1-2.6 2.2-3.8 3.8-3.8s2.8 1.2 3.8 3.8M8.4 11.6 7.2 7.4M11.6 11.6l1.2-4.2"/><circle cx="7" cy="6.8" r="1" fill="currentColor"/><circle cx="13" cy="6.8" r="1" fill="currentColor"/></svg>',
       // The whale keeps its own two colours (accepted T2 art, whale-avatar.svg).
       dsh: '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M18.2 11.4C18.2 7.4 15.1 5.4 11.4 5.4C8.4 5.4 6.5 7.4 5.7 10.1C4.4 8.2 3.3 7.2 2.1 7.6C1.3 7.9 1.5 9.6 3.1 10.9C1.6 11.9 1.4 13.7 2.4 14.3C3.5 14.9 4.7 13.8 5.9 13.2C7.1 15.1 9.4 16 12.6 16C16.1 16 18.2 14.3 18.2 11.4Z" fill="#7DD3FC" stroke="#0B3B60" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.6 13.5Q12.8 14.1 17.5 12.6C17 14.7 15.2 15.7 12.5 15.7C9.9 15.7 8.4 15 7.6 13.5Z" fill="#FFFFFF" stroke="none"/><path d="M7.6 13.5Q12.8 14.1 17.5 12.6" fill="none" stroke="#0B3B60" stroke-width="0.95" stroke-linecap="round"/><path d="M18.2 11.4C18.2 7.4 15.1 5.4 11.4 5.4C8.4 5.4 6.5 7.4 5.7 10.1C4.4 8.2 3.3 7.2 2.1 7.6C1.3 7.9 1.5 9.6 3.1 10.9C1.6 11.9 1.4 13.7 2.4 14.3C3.5 14.9 4.7 13.8 5.9 13.2C7.1 15.1 9.4 16 12.6 16C16.1 16 18.2 14.3 18.2 11.4Z" fill="none" stroke="#0B3B60" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><circle cx="14.1" cy="9.8" r="1.15" fill="#0B3B60"/></svg>',
     };
