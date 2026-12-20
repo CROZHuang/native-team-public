@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 
 from .checkouts import location, project_path
 from .inspection import readonly_snapshot
@@ -31,6 +32,7 @@ from .quota_capture import atomic_json, pseudonym, read_json, text
 from .quota_native import find_codex_binary
 from .recovery import alias_lock_held, inbox_waits
 from .schema import available, has_native_quota
+from .session_titles import clean_title, titles_for_members
 from .store import TeamError, client_capabilities
 
 RESUME_BINDINGS_FILE = "resume-sessions.json"
@@ -2790,6 +2792,184 @@ def execute_launch_plans(
     return results
 
 
+def _char_display_width(ch):
+    if not ch or unicodedata.combining(ch):
+        return 0
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_width(value):
+    return sum(_char_display_width(ch) for ch in value)
+
+
+def _truncate_display(value, max_width):
+    if max_width <= 0:
+        return ""
+    if _display_width(value) <= max_width:
+        return value
+    if max_width == 1:
+        return "…"
+    out_chars = []
+    used = 0
+    for ch in value:
+        w = _char_display_width(ch)
+        if used + w > max_width - 1:
+            break
+        out_chars.append(ch)
+        used += w
+    return "".join(out_chars) + "…"
+
+
+def _terminal_columns(columns=None):
+    if isinstance(columns, int) and columns > 0:
+        return columns
+    try:
+        cols = shutil.get_terminal_size((100, 24)).columns
+        return cols if cols > 0 else 100
+    except OSError:
+        return 100
+
+
+def _lookup_member_titles(members, *, agy_home=None, codex_home=None, claude_home=None):
+    """Best-effort human-UI-only lookup via `session_titles.titles_for_members`; fails closed to `{}`."""
+    if not members:
+        return {}
+    try:
+        raw = titles_for_members(
+            members,
+            agy_home=agy_home,
+            codex_home=codex_home,
+            claude_home=claude_home,
+        )
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    cleaned = {}
+    for mid, title in raw.items():
+        if isinstance(mid, str) and isinstance(title, str):
+            val = clean_title(title)
+            if val:
+                cleaned[mid] = val
+    return cleaned
+
+
+def _duplicate_title_member_ids(members, titles, *, title_budget=None):
+    """Return member IDs whose full or truncated visible title collides with another member in the team."""
+    full_counts = {}
+    shown_counts = {}
+    entries = []
+    for m in members:
+        mid = m["member_id"]
+        alias = m["alias"]
+        title = titles.get(mid, "")
+        primary = title or alias
+        shown = _truncate_display(primary, title_budget) if (title_budget and title) else primary
+        full_key = title.casefold() if title else ""
+        shown_key = shown.casefold()
+        if full_key:
+            full_counts[full_key] = full_counts.get(full_key, 0) + 1
+        shown_counts[shown_key] = shown_counts.get(shown_key, 0) + 1
+        entries.append((mid, title, full_key, shown_key))
+    dups = set()
+    for mid, title, full_key, shown_key in entries:
+        if (full_key and full_counts.get(full_key, 0) > 1) or (
+            title and shown_counts.get(shown_key, 0) > 1
+        ):
+            dups.add(mid)
+    return dups
+
+
+def _filter_members(members, titles, query):
+    if not query:
+        return list(members)
+    # Placeholder titles are excluded when reading metadata, not when filtering.
+    # A search that doesn't match anything must not select every member.
+    needle = " ".join(query.split()).casefold()
+    if not needle:
+        return []
+    matched = []
+    for m in members:
+        alias = m["alias"]
+        title = titles.get(m["member_id"], "")
+        if (
+            needle in alias.casefold()
+            or needle in f"@{alias}".casefold()
+            or (title and needle in title.casefold())
+        ):
+            matched.append(m)
+    return matched
+
+
+def _format_member_display_line(
+    member,
+    title,
+    *,
+    duplicate=False,
+    columns=100,
+    ansi=False,
+    prefix="",
+    status_plain="",
+    status_rendered="",
+    session_text="",
+    model_part="",
+):
+    """Render one human-readable member row with title + `@alias`, duplicate disambiguation, and narrow fallback."""
+    alias = member["alias"]
+    provider = member["provider"]
+    alias_tag = f"@{alias}"
+    cols = _terminal_columns(columns)
+
+    # Ultra-narrow terminals (<64 cols): fall back to `@alias` so stable addressing never wraps or disappears.
+    if cols < 64:
+        ident = f"\x1b[1m{alias_tag}\x1b[0m" if ansi else alias_tag
+        st = status_rendered or status_plain
+        compact = f"{prefix}{ident} [{provider}] {st}".rstrip()
+        if not ansi:
+            return _truncate_display(compact, max(20, cols - 1))
+        return compact
+
+    title_budget = 22 if cols >= 100 else (16 if cols >= 80 else 12)
+    shown_title = _truncate_display(title, title_budget) if title else ""
+    truncated = bool(title and shown_title != title)
+    same_as_alias = bool(title and not truncated and not duplicate and title in (alias, alias_tag))
+
+    if shown_title and not same_as_alias:
+        if ansi:
+            alias_color = "\x1b[33m" if (duplicate or truncated) else "\x1b[90m"
+            dup_note = " \x1b[33m[重名]\x1b[0m" if duplicate else ""
+            ident_plain = f"{shown_title} ({alias_tag})" + (" [重名]" if duplicate else "")
+            ident_styled = f"\x1b[1m{shown_title}\x1b[0m {alias_color}({alias_tag})\x1b[0m{dup_note}"
+        else:
+            dup_note = " · 重名" if duplicate else ""
+            ident_plain = f"{shown_title} ({alias_tag}{dup_note})"
+            ident_styled = ident_plain
+    else:
+        ident_plain = alias_tag
+        ident_styled = f"\x1b[1m{alias_tag}\x1b[0m" if ansi else alias_tag
+
+    st_out = status_rendered if ansi and status_rendered else status_plain
+    if cols < 80:
+        # Narrow screen (64–79 cols): keep title + @alias + provider + status; append source/session if duplicate or truncated.
+        src_hint = f" · {session_text}" if (session_text and (duplicate or truncated)) else ""
+        if ansi:
+            return f"{prefix}{ident_styled} [{provider}] {st_out}{src_hint}"
+        return f"{prefix}{ident_plain} [{provider}]: {st_out}{src_hint}"
+
+    if ansi:
+        pad = " " * max(1, 28 - _display_width(ident_plain))
+        return (
+            f"{prefix}{ident_styled}{pad}[{provider:<6}]  "
+            f"{st_out}  ·  {session_text}{model_part}"
+        )
+    return (
+        f"{prefix}{ident_plain} [{provider}]: "
+        f"{st_out} · {session_text}{model_part}"
+    )
+
+
 def _status_badge(member):
     st = member["online_state"]
     waits = member.get("inbox_waits")
@@ -2852,6 +3032,8 @@ def _read_key():
             return "SPACE"
         if ch == "\x1b":
             return "ESC"
+        if ch in ("\x08", "\x7f"):
+            return "BACKSPACE"
         if ch in ("\x00", "\xe0"):
             code = msvcrt.getwch()
             return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(code, "")
@@ -2865,13 +3047,24 @@ def _read_key():
     old = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        ch = os.read(fd, 1).decode("utf-8", errors="replace")
+        first = os.read(fd, 1)
+        if not first:
+            return ""
+        b0 = first[0]
+        if b0 >= 0xC0:
+            need = 3 if b0 >= 0xF0 else (2 if b0 >= 0xE0 else 1)
+            extra = os.read(fd, need)
+            ch = (first + extra).decode("utf-8", errors="replace")
+        else:
+            ch = first.decode("utf-8", errors="replace")
         if ch == "\x03":
             raise KeyboardInterrupt
         if ch in ("\r", "\n"):
             return "ENTER"
         if ch == " ":
             return "SPACE"
+        if ch in ("\x7f", "\x08"):
+            return "BACKSPACE"
         if ch == "\x1b":
             if select.select([fd], [], [], 0.04)[0]:
                 seq = os.read(fd, 2).decode("utf-8", errors="replace")
@@ -2994,6 +3187,7 @@ def run_interactive_tui(
     claude_home=None,
     read_key=_read_key,
     out=None,
+    columns=None,
 ):
     """Two-level (`/resume`-style) interactive picker: Team List -> Member Sessions."""
     out = sys.stdout if out is None else out
@@ -3033,9 +3227,24 @@ def run_interactive_tui(
     selected_ids = None
     auto_monitor = not no_services and not snapshot["monitor"].get("running")
     notice = ""
+    search_mode = False
+    search_query = ""
+    team_titles_cache = {}
+
+    def _get_team_titles(team_obj, *, force=False):
+        tid = team_obj["id"]
+        if force or tid not in team_titles_cache:
+            team_titles_cache[tid] = _lookup_member_titles(
+                team_obj["members"],
+                agy_home=agy_home,
+                codex_home=codex_home,
+                claude_home=claude_home,
+            )
+        return team_titles_cache[tid]
 
     def _reload_snapshot(*, preserve_team_id=None):
         nonlocal snapshot, teams, team_idx, auto_monitor
+        team_titles_cache.clear()
         snapshot = inspect_resume(
             state,
             project=project,
@@ -3155,6 +3364,8 @@ def run_interactive_tui(
             elif key in ("ENTER", "RIGHT"):
                 screen = "members"
                 member_idx = 0
+                search_mode = False
+                search_query = ""
                 selected_ids = {
                     m["member_id"]
                     for m in teams[team_idx]["members"]
@@ -3163,8 +3374,19 @@ def run_interactive_tui(
         else:
             team = teams[team_idx]
             members = team["members"]
+            member_titles = _get_team_titles(team)
+            visible_members = _filter_members(members, member_titles, search_query)
+            if visible_members:
+                member_idx = min(member_idx, len(visible_members) - 1)
+            else:
+                member_idx = 0
             if selected_ids is None:
                 selected_ids = {m["member_id"] for m in members if m["default_selected"]}
+            cols = _terminal_columns(columns)
+            title_budget = 22 if cols >= 100 else (16 if cols >= 80 else 12)
+            dup_ids = _duplicate_title_member_ids(
+                members, member_titles, title_budget=title_budget
+            )
             _clear_screen(out)
             out.write(
                 f"\x1b[1;36mNative Team · Resume\x1b[0m › \x1b[1m{team['name']}\x1b[0m [{team['state']}] ({team['project']})\n"
@@ -3187,11 +3409,29 @@ def run_interactive_tui(
             out.write(
                 f"窗口策略: {win_str} (w) · 模型策略: {model_policy} (i) · Codex: {codex_mode} (c)\n"
             )
-            out.write(
-                "  ↑/↓ 移动 · Space 勾选/取消 · b 指定会话UUID · i 切换模型继承 · a 全选掉线 · Enter 恢复已选 · "
-                + ("q 退出\n\n" if pinned_team else "Esc 返回团队列表 · q 退出\n\n")
-            )
-            for idx, m in enumerate(members):
+            if search_mode:
+                out.write(
+                    f"  \x1b[1;36m搜索 (标题/@别名): /{search_query}▏\x1b[0m  "
+                    f"(匹配 {len(visible_members)}/{len(members)} · Enter 确认筛选 · Backspace 删字 · Esc 清空)\n\n"
+                )
+            elif search_query:
+                visible_ids = {m["member_id"] for m in visible_members}
+                hidden_selected = sum(
+                    1 for m in members if m["member_id"] in selected_ids and m["member_id"] not in visible_ids
+                )
+                hidden_note = f" · 另有 {hidden_selected} 项隐藏已选不参与本次启动" if hidden_selected else ""
+                out.write(
+                    f"  \x1b[36m筛选: /{search_query}\x1b[0m (匹配 {len(visible_members)}/{len(members)} · 仅操作可见成员{hidden_note}) · "
+                    "↑/↓ 移动 · Space 勾选 · / 修改 · Esc 清空 · Enter 仅恢复可见已选\n\n"
+                )
+            else:
+                out.write(
+                    "  ↑/↓ 移动 · Space 勾选/取消 · / 搜索标题或@别名 · b 指定会话UUID · i 切换模型继承 · a 全选掉线 · Enter 恢复已选 · "
+                    + ("q 退出\n\n" if pinned_team else "Esc 返回团队列表 · q 退出\n\n")
+                )
+            if not visible_members:
+                out.write("  \x1b[90m(无匹配成员，按 / 修改搜索词或 Esc 清空筛选)\x1b[0m\n")
+            for idx, m in enumerate(visible_members):
                 pointer = "\x1b[1;32m❯\x1b[0m" if idx == member_idx else " "
                 checked = "[x]" if m["member_id"] in selected_ids else "[ ]"
                 st_text = _status_badge(m)
@@ -3204,21 +3444,58 @@ def run_interactive_tui(
                 sess_text = _session_badge(m)
                 mtag = _format_model_tag(m.get("model") or "", m.get("effort") or "")
                 model_part = f" · {mtag}" if mtag else ""
-                out.write(
-                    f" {pointer} {checked} \x1b[1m{m['alias']:<18}\x1b[0m [{m['provider']:<6}]  "
-                    f"{st_colored}  ·  {sess_text}{model_part}\n"
+                row = _format_member_display_line(
+                    m,
+                    member_titles.get(m["member_id"], ""),
+                    duplicate=m["member_id"] in dup_ids,
+                    columns=cols,
+                    ansi=True,
+                    prefix=f" {pointer} {checked} ",
+                    status_plain=st_text,
+                    status_rendered=st_colored,
+                    session_text=sess_text,
+                    model_part=model_part,
                 )
+                out.write(row + "\n")
             if notice:
                 out.write(f"\n  \x1b[33m{notice}\x1b[0m\n")
             out.flush()
             key = read_key()
             notice = ""
-            if key in ("UP", "k") and members:
-                member_idx = (member_idx - 1) % len(members)
-            elif key in ("DOWN", "j") and members:
-                member_idx = (member_idx + 1) % len(members)
-            elif key == "SPACE" and members:
-                cur = members[member_idx]
+            if search_mode:
+                if key == "ENTER":
+                    search_mode = False
+                elif key == "ESC":
+                    search_query = ""
+                    search_mode = False
+                    member_idx = 0
+                elif key == "BACKSPACE":
+                    if search_query:
+                        search_query = search_query[:-1]
+                        member_idx = 0
+                    else:
+                        search_mode = False
+                elif key == "SPACE":
+                    search_query += " "
+                    member_idx = 0
+                elif key == "UP" and visible_members:
+                    member_idx = (member_idx - 1) % len(visible_members)
+                elif key == "DOWN" and visible_members:
+                    member_idx = (member_idx + 1) % len(visible_members)
+                elif key in ("UP", "DOWN", "LEFT", "RIGHT", ""):
+                    pass
+                elif isinstance(key, str) and key.isprintable():
+                    search_query += key
+                    member_idx = 0
+                continue
+            if key == "/":
+                search_mode = True
+            elif key in ("UP", "k") and visible_members:
+                member_idx = (member_idx - 1) % len(visible_members)
+            elif key in ("DOWN", "j") and visible_members:
+                member_idx = (member_idx + 1) % len(visible_members)
+            elif key == "SPACE" and visible_members:
+                cur = visible_members[member_idx]
                 mid = cur["member_id"]
                 if mid in selected_ids:
                     selected_ids.remove(mid)
@@ -3231,8 +3508,13 @@ def run_interactive_tui(
                             f"提示：{cur['alias']} 当前已持 MCP 锁在线；除非原窗口正在关闭，否则重复连接会被锁拒绝。"
                         )
             elif key == "a":
-                selected_ids = {m["member_id"] for m in members if m["default_selected"]}
-                notice = f"已重置为仅勾选掉线活动成员（{len(selected_ids)} 个）。"
+                if search_query:
+                    vis_offline = {m["member_id"] for m in visible_members if m["default_selected"]}
+                    selected_ids.update(vis_offline)
+                    notice = f"已勾选当前筛选结果中的掉线成员（{len(vis_offline)} 个，未改动隐藏成员）。"
+                else:
+                    selected_ids = {m["member_id"] for m in members if m["default_selected"]}
+                    notice = f"已重置为仅勾选掉线活动成员（{len(selected_ids)} 个）。"
             elif key == "m" and not no_services and not snapshot["monitor"].get("running"):
                 auto_monitor = not auto_monitor
             elif key == "w":
@@ -3256,8 +3538,8 @@ def run_interactive_tui(
                 if inherit_model and not was_inherit:
                     if not _reload_snapshot(preserve_team_id=team["id"]):
                         return 0
-            elif key == "b" and members:
-                cur = members[member_idx]
+            elif key == "b" and visible_members:
+                cur = visible_members[member_idx]
                 if cur["provider"] == "agy":
                     bound_map = {
                         m["session_id"]: m["alias"]
@@ -3274,21 +3556,43 @@ def run_interactive_tui(
                         read_key=read_key,
                         out=out,
                     )
+                    _get_team_titles(team, force=True)
                 else:
                     notice = f"{cur['provider']} 会话直接使用账本已登记的 native_id ({cur.get('session_id') or '无'})。"
             elif key in ("ESC", "LEFT"):
+                if key == "ESC" and search_query:
+                    search_query = ""
+                    member_idx = 0
+                    continue
                 if pinned_team:
                     _clear_screen(out)
                     return 0
                 screen = "teams"
                 selected_ids = None
+                search_query = ""
+                search_mode = False
             elif key == "q":
                 _clear_screen(out)
                 return 0
             elif key == "ENTER":
-                chosen_members = [m for m in members if m["member_id"] in selected_ids]
-                if not chosen_members and not (auto_monitor and not snapshot["monitor"].get("running")):
-                    notice = "当前未勾选需要恢复的成员（按 Space 勾选，或按 Esc 返回）。"
+                action_pool = visible_members if search_query else members
+                chosen_members = [m for m in action_pool if m["member_id"] in selected_ids]
+                if not chosen_members and not (
+                    not search_query and auto_monitor and not snapshot["monitor"].get("running")
+                ):
+                    if search_query:
+                        visible_ids = {m["member_id"] for m in visible_members}
+                        hidden_selected = sum(
+                            1 for m in members if m["member_id"] in selected_ids and m["member_id"] not in visible_ids
+                        )
+                        if hidden_selected:
+                            notice = (
+                                f"当前筛选结果中无已勾选成员（另有 {hidden_selected} 个隐藏已选未启动；按 Space 勾选可见项或 Esc 清空筛选）。"
+                            )
+                        else:
+                            notice = "当前筛选结果中无已勾选成员（按 Space 勾选可见项或 Esc 清空筛选）。"
+                    else:
+                        notice = "当前未勾选需要恢复的成员（按 Space 勾选，或按 Esc 返回）。"
                     continue
                 bound_map = {
                     m["session_id"]: m["alias"]
@@ -3379,7 +3683,13 @@ def _print_non_interactive_overview(
     inherit_model=True,
     model_override=None,
     effort_override=None,
+    agy_home=None,
+    codex_home=None,
+    claude_home=None,
+    columns=None,
+    out=None,
 ):
+    out = sys.stdout if out is None else out
     teams = snapshot["teams"]
     if team_filter:
         teams = [
@@ -3388,25 +3698,47 @@ def _print_non_interactive_overview(
             if t["name"] == team_filter or t["id"] == team_filter or t["id"].startswith(team_filter)
         ]
     mon = snapshot["monitor"]
-    print(
+    out.write(
         f"Native Team · Resume 概览 · monitor={'运行中' if mon.get('running') else '未运行'} · "
-        f"quota={'已启用' if snapshot['quota_enabled'] else '未启用'}"
+        f"quota={'已启用' if snapshot['quota_enabled'] else '未启用'}\n"
     )
     if not teams:
-        print("  没有匹配的团队。")
+        out.write("  没有匹配的团队。\n")
+        out.flush()
         return
+    cols = _terminal_columns(columns)
+    title_budget = 22 if cols >= 100 else (16 if cols >= 80 else 12)
+    all_members = [m for t in teams for m in t["members"]]
+    titles = _lookup_member_titles(
+        all_members,
+        agy_home=agy_home,
+        codex_home=codex_home,
+        claude_home=claude_home,
+    )
     for t in teams:
-        print(
+        out.write(
             f"\n{t['name']} [{t['state']}] · 在线 {t['online_count']}/{t['active_count']} · "
-            f"待办 {t['pending_tasks']} · 未读 {t['unread_messages']} ({t['project']})"
+            f"待办 {t['pending_tasks']} · 未读 {t['unread_messages']} ({t['project']})\n"
+        )
+        dup_ids = _duplicate_title_member_ids(
+            t["members"], titles, title_budget=title_budget
         )
         for m in t["members"]:
             mark = "[待恢复]" if m["default_selected"] else "[已在线]" if m["online_state"].startswith("online") or m["online_state"] == "codex_monitored" else f"[{m['state']}]"
             mtag = _format_model_tag(m.get("model") or "", m.get("effort") or "")
             model_part = f" · {mtag}" if mtag else ""
-            print(
-                f"  {mark} {m['alias']} [{m['provider']}]: {_status_badge(m)} · {_session_badge(m)}{model_part}"
+            row = _format_member_display_line(
+                m,
+                titles.get(m["member_id"], ""),
+                duplicate=m["member_id"] in dup_ids,
+                columns=cols,
+                ansi=False,
+                prefix=f"  {mark} ",
+                status_plain=_status_badge(m),
+                session_text=_session_badge(m),
+                model_part=model_part,
             )
+            out.write(row + "\n")
             if m["default_selected"]:
                 plan = build_member_launch_plan(
                     m,
@@ -3418,7 +3750,8 @@ def _print_non_interactive_overview(
                     model_override=model_override,
                     effort_override=effort_override,
                 )
-                print(f"    恢复命令: {plan['copyable']}")
+                out.write(f"    恢复命令: {plan['copyable']}\n")
+    out.flush()
 
 
 def run_resume_cli(
@@ -3584,5 +3917,8 @@ def run_resume_cli(
         inherit_model=inherit_model,
         model_override=model_override,
         effort_override=effort_override,
+        agy_home=agy_home,
+        codex_home=codex_home,
+        claude_home=claude_home,
     )
     return 0

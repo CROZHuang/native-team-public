@@ -6,6 +6,7 @@
 // other tabs; card positions and the camera stay in this browser.
 window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabel, taskStates }) => {
   const { t, locale } = window.nativeTeamI18n;
+  const memberLabel = alias => window.nativeTeamSource.memberLabel(view.item, alias);
   const NS = "http://www.w3.org/2000/svg";
   const SEAT = { w: 212, h: 86 };
   const TAG = { w: 180, h: 34 };
@@ -101,13 +102,13 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
   }
 
   function sentence(event, roles) {
-    const who = event.actor || t("某位成员");
+    const who = memberLabel(event.actor) || t("某位成员");
     if (event.target_type === "member") {
-      return event.actor && event.actor !== event.member ? t("{0} 把 {1} 加入团队", who, event.member) : t("{0} 加入团队", event.member);
+      return event.actor && event.actor !== event.member ? t("{0} 把 {1} 加入团队", who, memberLabel(event.member)) : t("{0} 加入团队", memberLabel(event.member));
     }
-    if (event.target_type === "model") return t("{0} 把模型从 {1} 换成 {2}", event.member, event.previous, event.model);
+    if (event.target_type === "model") return t("{0} 把模型从 {1} 换成 {2}", memberLabel(event.member), event.previous, event.model);
     const entry = roles.get(event.target_id) || {};
-    const others = (event.recipients || []).map((item) => item.alias).join(t("、"));
+    const others = (event.recipients || []).map((item) => memberLabel(item.alias)).join(t("、"));
     if (event.target_type === "message") {
       if (event.kind === "handoff") return t("{0} 向 {1} 交接工作", who, others || t("团队"));
       if (event.kind === "user_instruction") return t("{0} 转达了用户的方向", who);
@@ -119,10 +120,10 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     }
     const name = entry.title ? t("「{0}」", short(entry.title, 34)) : t("这项任务");
     return ({
-      assigned: t("{0} 把{1}交给 {2}", who, name, entry.owner || t("执行者")),
+      assigned: t("{0} 把{1}交给 {2}", who, name, memberLabel(entry.owner) || t("执行者")),
       claimed: t("{0} 开始做{1}", who, name),
-      review: t("{0} 把{1}交给 {2} 评审", who, name, entry.reviewer || t("评审者")),
-      revise: t("{0} 请 {2} 修改{1}", who, name, entry.owner || t("执行者")),
+      review: t("{0} 把{1}交给 {2} 评审", who, name, memberLabel(entry.reviewer) || t("评审者")),
+      revise: t("{0} 请 {2} 修改{1}", who, name, memberLabel(entry.owner) || t("执行者")),
       accept: t("{0} 验收了{1}", who, name),
       block: t("{0} 报告{1}受阻", who, name),
       cancelled: t("{0} 取消了{1}", who, name),
@@ -580,6 +581,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
   }
 
   function seatMarkup(member) {
+    const { title, handle, label } = window.nativeTeamSource.identity(member);
     const availability = member.availability || {};
     const held = Boolean(availability.held || availability.quota_hold);
     // Only the quota monitor's own holds are about quota; a pause a member recorded is just a pause.
@@ -595,9 +597,9 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
     return `<button type="button" class="seat${held ? " seat-held" : ""}${member.state === "inactive" ? " seat-off" : ""}" data-detail="member" data-id="${esc(member.id)}" data-seat="${esc(member.id)}" data-provider="${esc(String(member.provider || "").toLowerCase())}" data-mood="idle">
       ${botMarkup(member.provider)}${model || evidenced ? `<span class="seat-model"${model ? ` title="${esc(t("模型：{0}", model))}"` : " hidden"}>${esc(model)}</span>` : ""}
       <span class="seat-card">
-        <span class="seat-head">${providerAvatar(member.provider)}<strong class="seat-name">${esc(member.id)}</strong>${unread ? `<span class="seat-unread" title="${esc(t("{0} 条消息还没读", unread))}">${unread}</span>` : ""}</span>
+        <span class="seat-head">${providerAvatar(member.provider)}<strong class="seat-name" dir="auto" title="${esc(label)}">${esc(title)}</strong>${unread ? `<span class="seat-unread" title="${esc(t("{0} 条消息还没读", unread))}">${unread}</span>` : ""}</span>
         <span class="seat-work">${esc(short(member.current, 80))}</span>
-        <span class="seat-foot"><span class="seat-note" title="${esc(note)}">${esc(note)}</span></span>
+        <span class="seat-foot">${handle ? `<span class="seat-handle" title="${esc(handle)}">${esc(handle)}</span>` : ""}<span class="seat-note" title="${esc(note)}">${esc(note)}</span></span>
       </span>
     </button>`;
   }
@@ -704,7 +706,7 @@ window.nativeTeamStage = ({ esc, providerAvatar, providerLabel, availabilityLabe
       const holder = svg("g", { class: "arc-group", "data-from": entry.from, "data-to": entry.to, "data-weight": weight, "data-type": entry.type });
       const path = svg("path", { d: shape.d, class: `arc arc-${entry.type} arc-${pace} arc-w${weight}`, "marker-end": `url(#stage-tip-${entry.type})` });
       const label = svg("title");
-      label.textContent = t("{0} → {1}：{2} 次，最近 {3}", entry.from, entry.to, entry.count, clock(entry.last));
+      label.textContent = t("{0} → {1}：{2} 次，最近 {3}", memberLabel(entry.from), memberLabel(entry.to), entry.count, clock(entry.last));
       path.append(label);
       const count = svg("g", { class: "arc-count", transform: `translate(${shape.mid.x.toFixed(1)} ${shape.mid.y.toFixed(1)})` });
       const text = svg("text", { "text-anchor": "middle", dy: "4" });

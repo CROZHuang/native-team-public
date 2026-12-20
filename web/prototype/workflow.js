@@ -3,22 +3,22 @@
 // Rendering uses the same escaping, status vocabulary and drawers as the workbench.
 window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decisionStates, closed, quotaless }) => {
   const { t } = window.nativeTeamI18n;
-  const short = (text, limit) => { const value = String(text || ""); return value.length > limit ? `${value.slice(0, limit - 1)}…` : value; };
-  function laneLines(text, columns) {
+  const { identity, memberLabel } = window.nativeTeamSource;
+  function laneLines(text, columns, rows = 2) {
     let remaining = String(text || "").replace(/\s+/g, " ").trim();
     const lines = [];
-    for (let row = 0; row < 2 && remaining; row += 1) {
+    for (let row = 0; row < rows && remaining; row += 1) {
       let length = 0, units = 0;
       for (const character of remaining) {
         const next = /[^\u0000-\u00ff]/.test(character) ? 1 : character === " " ? .3 : .56;
-        if (units + next > columns - (row === 1 ? 1 : 0)) break;
+        if (units + next > columns - (row === rows - 1 ? 1 : 0)) break;
         units += next; length += character.length;
       }
       if (length < remaining.length && row === 0) {
         const space = remaining.lastIndexOf(" ", length);
         if (space > length / 2) length = space;
       }
-      lines.push(remaining.slice(0, length).trim() + (row === 1 && length < remaining.length ? "…" : ""));
+      lines.push(remaining.slice(0, length).trim() + (row === rows - 1 && length < remaining.length ? "…" : ""));
       remaining = remaining.slice(length).trim();
     }
     return lines;
@@ -123,18 +123,19 @@ window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decis
       }
       if (flow.kind === "message") {
         const count = flow.messages.length, pending = flow.received < count;
-        const label = t("{0} → {1} · {2} · {3} 条，已读取 {4} 条", flow.from, flow.to, messageLabels[flow.messageKind] || flow.messageKind, count, flow.received);
+        const label = t("{0} → {1} · {2} · {3} 条，已读取 {4} 条", memberLabel(item, flow.from), memberLabel(item, flow.to), messageLabels[flow.messageKind] || flow.messageKind, count, flow.received);
         return `<g role="button" tabindex="0" class="workflow-edge msg-edge msg-${esc(flow.messageKind)}${pending ? " msg-pending" : ""}" data-detail="msgflow" data-id="${esc(flow.id)}" aria-label="${esc(label)}"><title>${esc(label)}</title><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" marker-end="url(#workflow-arrow)"/></g>`;
       }
-      const label = t("{0} → {1} · {2} · {3} 项任务", flow.from, flow.to, flow.kind === "request" ? t("发起执行") : t("提交评审"), flow.tasks.length);
+      const label = t("{0} → {1} · {2} · {3} 项任务", memberLabel(item, flow.from), memberLabel(item, flow.to), flow.kind === "request" ? t("发起执行") : t("提交评审"), flow.tasks.length);
       return `<g role="button" tabindex="0" class="workflow-edge flow-${flowState(flow)} ${flow.kind === "request" ? "flow-request" : ""}" data-detail="flow" data-id="${esc(flow.id)}" aria-label="${esc(label)}"><title>${esc(label)}</title><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" marker-end="url(#workflow-arrow)"/></g>`;
     }).join("");
     const nodes = members.map((member) => {
       const { x, y } = positions.get(member.id);
       const posture = member.availability?.held ? (quotaless(member) ? t("已暂停") : t("冷却")) : member.availability?.posture === "conserve" ? (quotaless(member) ? t("节省用量") : t("节省额度")) : "";
       const status = closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : posture || t("已登记");
-      const full = `${member.id} · ${member.provider} · ${status} · ${member.lane}`;
-      return `<g role="button" tabindex="0" class="workflow-node ${member.state === "inactive" ? "node-inactive" : ""}" data-detail="member" data-id="${esc(member.id)}" aria-label="${esc(full)}" transform="translate(${x} ${y})"><title>${esc(full)}</title><rect width="${nodeWidth}" height="${nodeHeight}" rx="8"/><text class="node-alias" x="14" y="29">${esc(short(member.id, Math.floor((nodeWidth - 28) / 8)))}</text><text class="node-meta" x="14" y="52">${esc(member.provider)} · ${esc(status)}</text><text class="node-lane">${laneLines(member.lane, (nodeWidth - 28) / 14).map((line, i) => `<tspan x="14" y="${79 + i * 19}">${esc(line)}</tspan>`).join("")}</text></g>`;
+      const { title, handle, label } = identity(member);
+      const full = `${label} · ${member.provider} · ${status} · ${member.lane}`;
+      return `<g role="button" tabindex="0" class="workflow-node ${member.state === "inactive" ? "node-inactive" : ""}" data-detail="member" data-id="${esc(member.id)}" aria-label="${esc(full)}" transform="translate(${x} ${y})"><title>${esc(full)}</title><rect width="${nodeWidth}" height="${nodeHeight}" rx="8"/><text class="node-alias" x="14" y="29">${esc(laneLines(title, (nodeWidth - 28) / 17, 1)[0])}</text><text class="node-meta" x="14" y="52">${esc(member.provider)} · ${esc(status)}</text>${handle ? `<text class="node-meta" x="14" y="74">${esc(laneLines(handle, (nodeWidth - 28) / 14, 1)[0])}</text>` : ""}<text class="node-lane">${laneLines(member.lane, (nodeWidth - 28) / 14, handle ? 1 : 2).map((line, i) => `<tspan x="14" y="${handle ? 96 : 79 + i * 19}">${esc(line)}</tspan>`).join("")}</text></g>`;
     }).join("");
     return `<svg class="workflow-graph" viewBox="0 0 ${width} ${height}" role="group" aria-label="${t("成员协作关系，可用 Tab 选择成员、任务流和消息往来")}"><defs><marker id="workflow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1 L 9 5 L 1 9"/></marker></defs>${paths}${nodes}</svg>${count < item.members.length ? `<p class="view-note">${t("图中最多显示 20 位成员；完整名单见工作进展。")}</p>` : ""}`;
   }
@@ -148,18 +149,18 @@ window.nativeTeamWorkflow = ({ esc, badge, detailButton, date, taskStates, decis
         const loaded = item.activity.find((entry) => entry.id === event.target_id);
         const { total, read, all } = receipt(event.recipients || []);
         const status = !total ? badge(t("已发出"), "ready") : all ? badge(t("已读取"), "accepted") : badge(t("已读取 {0} / {1}", read, total), "pending");
-        const to = (event.recipients || []).map((r) => r.alias).join(t("、"));
-        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(messageLabels[event.kind] || event.kind)}</span>${status}</div>${detailButton("event", event.target_id, loaded?.title || t("消息 #{0}", event.seq), "event-title")}<p class="view-note">${t("消息 #{0}{1}", event.seq, to ? t(" · 发给 {0}", esc(to)) : "")}</p></div></li>`;
+        const to = (event.recipients || []).map((r) => memberLabel(item, r.alias)).join(t("、"));
+        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(memberLabel(item, event.actor))} · ${esc(messageLabels[event.kind] || event.kind)}</span>${status}</div>${detailButton("event", event.target_id, loaded?.title || t("消息 #{0}", event.seq), "event-title")}<p class="view-note">${t("消息 #{0}{1}", event.seq, to ? t(" · 发给 {0}", esc(to)) : "")}</p></div></li>`;
       }
       if (event.target_type === "model") {
-        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.member)} · ${esc(t("换模型"))}</span></div>${detailButton("member", event.member, t("{0} → {1}", event.previous, event.model), "event-title")}<p class="view-note">${esc(t("在 {0} 到 {1} 之间切换；时间来自这个会话自己的客户端。", date(event.since), date(event.at)))}</p></div></li>`;
+        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(memberLabel(item, event.member))} · ${esc(t("换模型"))}</span></div>${detailButton("member", event.member, t("{0} → {1}", event.previous, event.model), "event-title")}<p class="view-note">${esc(t("在 {0} 到 {1} 之间切换；时间来自这个会话自己的客户端。", date(event.since), date(event.at)))}</p></div></li>`;
       }
       if (event.target_type === "member") {
-        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(t("成员加入"))}</span></div>${detailButton("member", event.member, t("{0} 加入团队", event.member), "event-title")}</div></li>`;
+        return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(memberLabel(item, event.actor))} · ${esc(t("成员加入"))}</span></div>${detailButton("member", event.member, t("{0} 加入团队", memberLabel(item, event.member)), "event-title")}</div></li>`;
       }
       const record = (event.target_type === "task" ? item.tasks : item.decisions).find((entry) => entry.id === event.target_id);
       const status = (event.target_type === "task" ? taskStates : decisionStates)[event.state] || event.state || t("状态无法读取");
-      return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(event.actor)} · ${esc(kinds[event.kind] || event.kind)}</span>${badge(status, event.state || "unknown")}</div>${detailButton(event.target_type, event.target_id, record?.title || t("查看记录"), "event-title")}<p class="view-note">${t("修订 {0}{1}", event.revision, event.round > 0 ? t(" · 返修轮次 {0}", event.round) : "")}</p></div></li>`;
+      return `<li><time>${esc(date(event.at))}</time><div><div class="timeline-meta"><span>${esc(memberLabel(item, event.actor))} · ${esc(kinds[event.kind] || event.kind)}</span>${badge(status, event.state || "unknown")}</div>${detailButton(event.target_type, event.target_id, record?.title || t("查看记录"), "event-title")}<p class="view-note">${t("修订 {0}{1}", event.revision, event.round > 0 ? t(" · 返修轮次 {0}", event.round) : "")}</p></div></li>`;
     }).join("")}</ol>`;
   }
 

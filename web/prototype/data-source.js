@@ -69,12 +69,25 @@
     };
   }
 
+  // Labels are for people. IDs, workflow edges, saved seats and actions keep the alias.
+  function identity(member) {
+    const handle = live ? `@${member.id}` : member.id;
+    const name = member.session_title;
+    if (!name || name === member.id || name === handle) return { title: handle, handle: "", label: handle };
+    return { title: name, handle, label: `${name} (${handle})` };
+  }
+
+  function memberLabel(item, alias) {
+    const member = item?.members?.find((entry) => entry.id === alias);
+    return member ? identity(member).label : alias || "";
+  }
+
   function deriveMemory(item) {
     const reports = item.members.filter((member) => member.reportedAt).sort((a, b) => b.reportedAt - a.reportedAt);
     const latest = reports[0];
     const accepted = item.tasks.filter((entry) => entry.state === "accepted");
     const pending = item.tasks.filter((entry) => !["accepted", "cancelled"].includes(entry.state));
-    const latestName = latest ? `${latest.id}${latest.state === "inactive" ? t("（已停用）") : ""}` : "";
+    const latestName = latest ? `${identity(latest).label}${latest.state === "inactive" ? t("（已停用）") : ""}` : "";
     item.current = latest ? t("{0}：{1}", latestName, latest.current) : t("成员尚未发布共享工作板；已登记不代表没有在工作。");
     item.next = latest?.next || t("尚未记录下一步。可在成员原生会话中继续正常工作并共享进展。");
     item.checkpoint = latest ? short(latest.current, 180) : t("共享工作板、决定和已验收成果会保留在这里。当前尚无工作板记录。");
@@ -125,7 +138,7 @@
   }
 
   window.nativeTeamSource = {
-    live, date, collectorDetail,
+    live, date, collectorDetail, identity, memberLabel,
     localQuota(refresh, signal) {
       return json("/api/quota", signal, { "X-Native-Team-Quota": refresh ? "refresh" : "read" }, 15000);
     },

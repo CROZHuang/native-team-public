@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import json
 import math
 from pathlib import Path
+import sqlite3
 import time
 
 from .change_manifest import latest
@@ -17,6 +18,8 @@ from .workbench_workflow import trusted_models, workflow_history
 from .quota_collector import collector_status
 from .quota_store import shared_claude_account, claude_display_sources
 from .recovery import inbox_waits
+from .resume import resolve_member_sessions
+from .session_titles import titles_for_members
 
 PAGE_SIZE = 50
 SECTIONS = {
@@ -302,7 +305,7 @@ def team_detail(state, identity):
         result["members"] = [
             dict(row)
             for row in db.execute(
-                """SELECT n.id AS member_id,n.alias,n.provider,p.lane,p.state,p.paths,
+                """SELECT n.id AS member_id,n.native_id,n.alias,n.provider,p.lane,p.state,p.paths,
                 b.current,b.next_step,b.blockers,b.handoffs,b.updated AS reported_at
             FROM peer_members p JOIN members n ON n.id=p.member_id
             LEFT JOIN peer_boards b ON b.team_id=p.team_id AND b.member_id=p.member_id
@@ -310,6 +313,24 @@ def team_detail(state, identity):
                 (identity,),
             )
         ]
+        # Never expose session IDs to the browser. Reuse the existing local bindings,
+        # without model inheritance (which would inspect conversation transcripts).
+        bindings = []
+        for member in result["members"]:
+            native_id = member.pop("native_id")
+            if member["state"] == "active" and result["state"] not in {"done", "cancelled"}:
+                bindings.append({
+                    "member_id": member["member_id"], "alias": member["alias"],
+                    "provider": member["provider"], "project": result["project"],
+                    "native_id": native_id,
+                })
+        if bindings:
+            try:
+                resolved = resolve_member_sessions(db, state, bindings, inherit_model=False)
+            except (OSError, ValueError, sqlite3.Error):
+                resolved = {}
+            for binding in bindings:
+                binding["session_id"] = resolved.get(binding["member_id"], {}).get("session_id")
         waits = {}
         if result["state"] not in {"done", "cancelled"}:
             try:
@@ -317,7 +338,7 @@ def team_detail(state, identity):
             except OSError:
                 pass  # no local process table: the page says nothing about waits
         for member in result["members"]:
-            actor = member.pop("member_id")
+            actor = member["member_id"]
             member.update(
                 checkouts.member_view(
                     db,
@@ -380,7 +401,13 @@ def team_detail(state, identity):
                     claude_display_sources(account)
                 )
             result["quota_collector"] = collector
-        return result
+    # Read client indexes after releasing the shared ledger snapshot.
+    titles = titles_for_members(bindings)
+    for member in result["members"]:
+        title = titles.get(member.pop("member_id"))
+        if title:
+            member["session_title"] = title
+    return result
 
 
 def record_page(state, identity, section, cursor=None):
