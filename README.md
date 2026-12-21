@@ -190,6 +190,18 @@ In each chosen conversation, call `team_join` with an alias and the same absolut
 
 Once the sessions have joined, one peer calls `peer_team` with the participating aliases. Peers use `team_state`, `peer_sync` and `peer_ack` to receive shared context. They can send a `peer_message`, assign a task with `peer_task_create`, and record the review separately from receipt. `peer_sync` also returns `since_last_ack`: up to ten one-line changes by other peers (boards, task transitions, decisions, member changes) since the snapshot the member last acknowledged. A `stale_scope` hint names members whose declared paths have not changed for 24 hours while they own no open task. `peer_task_report` accepts an optional `unverified` list of up to 16 short items, which the reviewer sees with the task. An executor reports once per claim. `blocked=True` means only that the work could not be done (no access, missing input, out of quota); finished work whose result is bad news, such as failing tests, is a normal report with the findings in `result`, so the reviewer can tell "could not do it" from "did it, and here is what is wrong". An idle agy or Claude session can arm its own read-only `native-team wait --project … --alias … --mode actionable`. Work arriving while a client is closed remains available when it reconnects.
 
+An inactive member keeps their history and receives no new deliveries in that team.
+If a named recipient is inactive, `peer_message` rejects the entire new send.
+Broadcasts and automatic updates skip inactive recipients. Reactivation restores
+access to the current team snapshot without replaying messages sent during inactivity.
+An active member who is offline or on quota cooldown still receives queued messages.
+
+Run `native-team migrate` to enforce this rule for already running servers, then
+reconnect them for full validation. Older servers reject direct messages and handoffs
+to inactive peers. For milestones and blockers they can report success after skipping
+inactive names. Check `peer_receipts` before retrying. A key cannot be reused to
+change the audience of an earlier delivery.
+
 For a Codex reviewer, the monitor gives the current conversation 30 seconds to
 receive a new task report through `peer_sync` before queuing a wake-up. The
 report is visible immediately. The window starts at the oldest unread review

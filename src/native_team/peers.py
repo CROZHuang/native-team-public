@@ -504,20 +504,39 @@ class PeerStore:
                 result.append(name)
         return sorted(result)
 
-    def _publish(self, db, actor, team_id, kind, body, request_key, recipients=None):
+    def _publish(
+        self,
+        db,
+        actor,
+        team_id,
+        kind,
+        body,
+        request_key,
+        recipients=None,
+        *,
+        named=False,
+    ):
         body, request_key = (
             checked(body, "Message", 6000),
             checked(request_key, "Message key", 128),
         )
         roster = {
-            r[0]
+            r["member_id"]: r
             for r in db.execute(
-                "SELECT member_id FROM peer_members WHERE team_id=?", (team_id,)
+                """SELECT p.member_id, p.state, n.alias
+                   FROM peer_members p JOIN members n ON n.id=p.member_id
+                   WHERE p.team_id=?""",
+                (team_id,),
             )
         }
-        recipients = roster - {actor} if recipients is None else set(recipients)
-        if not recipients <= roster or actor not in roster:
+        recipients = roster.keys() - {actor} if recipients is None else set(recipients)
+        if not recipients <= roster.keys() or actor not in roster:
             raise TeamError("Messages may only be sent between selected team members")
+        inactive = {mid for mid in recipients if roster[mid]["state"] != "active"}
+        # Keep explicit targets intact for exact retries of historical sends.
+        # Shared events can still commit if a participant has been deactivated.
+        if not named:
+            recipients -= inactive
         prior = db.execute(
             "SELECT * FROM peer_messages WHERE team_id=? AND sender=? AND request_key=?",
             (team_id, actor, request_key),
@@ -535,6 +554,9 @@ class PeerStore:
                     "Message key already identifies different content or recipients"
                 )
             return dict(prior)
+        if named and inactive:
+            aliases = ", ".join(sorted(roster[mid]["alias"] for mid in inactive))
+            raise TeamError(f"Cannot send to inactive team members: {aliases}")
         count = db.execute(
             "SELECT count(*) FROM peer_messages m WHERE team_id=? AND EXISTS(SELECT 1 FROM peer_deliveries d JOIN peer_members p ON p.team_id=m.team_id AND p.member_id=d.recipient WHERE d.message_id=m.id AND d.acked_at IS NULL AND p.state='active')",
             (team_id,),
@@ -863,7 +885,7 @@ class PeerStore:
             raise TeamError("Direct messages and handoffs need explicit recipients")
         if kind == "user_instruction" and recipients is not None:
             raise TeamError(
-                "Shared user instructions must broadcast to every selected peer"
+                "Shared user instructions must broadcast to every active peer"
             )
         if recipients is not None and (
             not isinstance(recipients, list)
@@ -892,7 +914,9 @@ class PeerStore:
                 "SELECT 1 FROM peer_messages WHERE team_id=? AND sender=? AND request_key=?",
                 (team_id, actor, request_key),
             ).fetchone()
-            result = self._publish(db, actor, team_id, kind, body, request_key, ids)
+            result = self._publish(
+                db, actor, team_id, kind, body, request_key, ids, named=ids is not None
+            )
             if kind == "user_instruction" and not prior:
                 db.execute(
                     "UPDATE peer_teams SET epoch=epoch+1,revision=revision+1,updated=? WHERE id=?",

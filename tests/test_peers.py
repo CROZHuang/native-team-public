@@ -53,6 +53,120 @@ class PeerFixture(unittest.TestCase):
         return result
 
 
+class ActiveRecipientTests(PeerFixture):
+    def setUp(self):
+        super().setUp()
+        self.sender = self.members["agy1"]
+        self.tid = self.team["id"]
+        self.sync("code2")
+        self.peers.update_member(
+            self.members["code2"], self.tid, "code2", 1, state="inactive"
+        )
+
+    def recipients(self, message):
+        rows = self.peers.receipts(self.sender, message["team_id"], message["id"])
+        return {r["alias"] for r in rows["recipients"]}
+
+    def test_named_inactive_target_rejects_whole_list_without_spending_key(self):
+        for kind in ("direct", "handoff", "milestone", "blocker"):
+            args = self.sender, self.tid, kind, "Update", f"mixed-{kind}"
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(TeamError, "inactive.*code2"):
+                    self.peers.message(*args, ["code3", "code2"])
+                with self.assertRaisesRegex(TeamError, "inactive.*code2"):
+                    self.peers.message(*args, ["code2"])
+                with self.store.transaction() as db:
+                    self.assertIsNone(
+                        db.execute(
+                            "SELECT 1 FROM peer_messages WHERE request_key=?",
+                            (args[-1],),
+                        ).fetchone()
+                    )
+                sent = self.peers.message(*args, ["code3"])
+                self.assertEqual(self.recipients(sent), {"code3"})
+                self.assertEqual(self.peers.message(*args, ["code3"])["id"], sent["id"])
+
+    def test_broadcasts_skip_only_inactive_members_of_this_team_without_backfill(self):
+        # New processes must also protect ledgers awaiting the additive migration.
+        with self.store.transaction() as db:
+            db.execute("DROP TRIGGER IF EXISTS active_peer_delivery")
+        other = self.peers.create(
+            self.sender, "Other", "Separate membership", ["agy1", "code2"], "other"
+        )
+        direct = self.peers.message(
+            self.sender, other["id"], "direct", "Here", "here", ["code2"]
+        )
+        self.assertEqual(self.recipients(direct), {"code2"})
+        for kind in ("milestone", "blocker", "user_instruction"):
+            args = self.sender, self.tid, kind, "Change", f"broadcast-{kind}"
+            sent = self.peers.message(*args)
+            self.assertEqual(self.recipients(sent), {"agy2", "code3", "code4"})
+            self.assertEqual(self.peers.message(*args)["id"], sent["id"])
+        self.peers.update_member(
+            self.members["code2"], self.tid, "code2", 2, state="active"
+        )
+        self.assertEqual(self.sync("code2")["messages"], [])
+        with self.assertRaisesRegex(TeamError, "different content or recipients"):
+            self.peers.message(*args)
+        fresh = self.peers.message(
+            self.sender, self.tid, "direct", "New", "new", ["code2"]
+        )
+        self.assertEqual(self.recipients(fresh), {"code2"})
+
+    def test_exact_retry_after_deactivation_keeps_original_receipt_and_no_new_delivery(
+        self,
+    ):
+        args = self.sender, self.tid, "direct", "Update", "old", ["code3"]
+        original = self.peers.message(*args)
+        self.sync("code3")
+        before = self.peers.receipts(self.sender, self.tid, original["id"])
+        self.peers.update_member(
+            self.members["code3"], self.tid, "code3", 1, state="inactive"
+        )
+        self.assertEqual(self.peers.message(*args), original)
+        self.assertEqual(
+            self.peers.receipts(self.sender, self.tid, original["id"]), before
+        )
+        self.assertEqual(self.sync("code3")["messages"], [])
+
+    def test_migration_protects_deliveries_from_already_running_clients(self):
+        with self.store.transaction() as db:
+            db.execute("DROP TRIGGER IF EXISTS active_peer_delivery")
+        backup = migrate(self.store)
+        self.assertIsNotNone(backup)
+        self.assertIsNone(migrate(self.store))
+
+        # Mirror an old client's sequential delivery inserts in a single transaction.
+        def legacy_publish(kind):
+            with self.store.transaction() as db:
+                db.execute(
+                    "INSERT INTO peer_messages(id,team_id,sender,kind,body,request_key,created)"
+                    " VALUES(?,?,?,?,?,?,0)",
+                    (kind, self.tid, self.sender, kind, "Body", kind),
+                )
+                db.executemany(
+                    "INSERT INTO peer_deliveries(id,message_id,recipient) VALUES(?,?,?)",
+                    [
+                        (kind + name, kind, self.members[name])
+                        for name in ("code3", "code2", "code4")
+                    ],
+                )
+
+        for kind in ("direct", "handoff"):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "inactive"):
+                legacy_publish(kind)
+            with self.store.transaction() as db:
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT 1 FROM peer_messages WHERE id=?", (kind,)
+                    ).fetchone()
+                )
+        for kind in ("task", "membership", "milestone", "blocker", "user_instruction"):
+            legacy_publish(kind)
+            self.assertEqual(
+                self.recipients({"team_id": self.tid, "id": kind}), {"code3", "code4"}
+            )
+
 
 class NewerLedgerTests(PeerFixture):
     """A ledger upgraded by newer code stops older code before any read or write."""
@@ -732,6 +846,14 @@ class FlatTeamTests(PeerFixture):
             self.peers.update_member(
                 self.members["agy1"], self.team["id"], "code2", 1, state="inactive"
             )
+        self.peers.message(
+            self.members["agy2"],
+            self.team["id"],
+            "direct",
+            "Earlier",
+            "before",
+            ["code2"],
+        )
         changed = self.peers.update_member(
             self.members["agy1"],
             self.team["id"],
@@ -744,21 +866,22 @@ class FlatTeamTests(PeerFixture):
             self.members["agy2"],
             self.team["id"],
             "milestone",
-            "Preserve this change",
+            "While inactive",
             "while-inactive",
         )
         inactive = self.peers.sync(self.members["code2"], self.team["id"])
         self.assertEqual(inactive["action"], "inactive")
         self.assertTrue(inactive["sync_required"])
-        self.assertTrue(
-            any(m["body"] == "Preserve this change" for m in inactive["messages"])
-        )
+        self.assertEqual([m["body"] for m in inactive["messages"]], ["Earlier"])
         self.peers.update_member(
             self.members["code2"],
             self.team["id"],
             "code2",
             changed["revision"],
             state="active",
+        )
+        self.assertEqual(
+            [m["body"] for m in self.sync("code2")["messages"]], ["Earlier"]
         )
         self.assertTrue(
             self.peers.sync(self.members["agy2"], self.team["id"])["sync_required"]

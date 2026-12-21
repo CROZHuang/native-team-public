@@ -59,7 +59,7 @@ def register(mcp, peers, actor):
         paths: list[str] | None = None,
         user_instruction: str = "",
     ) -> dict:
-        """Set your continuing workstream/scope/activity. Other-peer changes require explicit user direction. Inactive keeps context."""
+        """Set your continuing workstream/scope/activity. Other-peer changes require explicit user direction. Inactive retains history and stops new deliveries in this team."""
         return peers.update_member(
             current(),
             team_id,
@@ -97,7 +97,7 @@ def register(mcp, peers, actor):
         request_key: str,
         recipients: list[str] | None = None,
     ) -> dict:
-        """Send direct/handoff to named peers, or broadcast milestone/blocker/user_instruction. Share relevant context, not private transcripts."""
+        """Send direct/handoff to named active peers. Milestone/blocker may name peers or broadcast. User instructions always broadcast. Any inactive name rejects the send. Broadcasts skip inactive peers. Keep private transcripts out."""
         who = current()
         return with_alert(
             who, peers.message(who, team_id, kind, body, request_key, recipients)

@@ -579,15 +579,21 @@ class ReviewWakeDebounceTests(ReviewWakeFixture):
         self.sync("code3")
         self.availability.record(reviewer, 7, "normal", "Quota normal")
 
-        # 5. Inactive reviewer does not wake even past 30s; wakes immediately on reactivation.
-        t5 = self.create_claimed_task("inactive-rev")
+        # 5. Escalate to the active creator without buffering a reviewer wake.
+        t5 = self.create_claimed_task("inactive-rev", creator="code2")
         self.peers.update_member(
             reviewer, self.team["id"], "code3", 1, state="inactive"
         )
-        self.submit_review(t5, 5000.0)
+        self.sync("code2")
+        report = self.submit_review(t5, 5000.0)
+        self.assertEqual(report["reviewer_handoff_needed"], 1)
+        self.assertIsNotNone(self.reserve_at(self.members["code2"], 5000.0))
         self.assertIsNone(self.reserve_at(reviewer, 5060.0))
         self.peers.update_member(reviewer, self.team["id"], "code3", 2, state="active")
-        self.assertIsNotNone(self.reserve_at(reviewer, 5060.0))
+        self.assertIsNone(self.reserve_at(reviewer, 5060.0))
+        page = self.sync("code3")
+        self.assertEqual(page["messages"], [])
+        self.assertIn(t5["id"], [task["id"] for task in page["tasks"]])
 
     def test_malformed_revision_does_not_stop_the_dispatcher(self):
         reviewer = self.members["code3"]

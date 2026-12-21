@@ -62,9 +62,9 @@ class FlatNativeToolsTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertFalse(result.isError)
 
-                async def call(alias, tool, **args):
+                async def call(caller, tool, **args):
                     result = await asyncio.wait_for(
-                        peers[alias].call_tool(tool, args), 10
+                        peers[caller].call_tool(tool, args), 10
                     )
                     self.assertFalse(result.isError, str(result.content))
                     return result.structuredContent or json.loads(
@@ -303,6 +303,59 @@ class FlatNativeToolsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIsNotNone(receipts["recipients"][0]["acked_at"])
                 self.assertEqual(len((await call("code3", "team_state"))["teams"]), 1)
+
+                await call(
+                    "agy2",
+                    "peer_member",
+                    team_id=team["id"],
+                    alias="agy2",
+                    revision=1,
+                    state="inactive",
+                )
+                mixed = await peers["code3"].call_tool(
+                    "peer_message",
+                    dict(
+                        team_id=team["id"],
+                        kind="direct",
+                        recipients=["agy1", "agy2"],
+                        body="New request",
+                        request_key="mixed",
+                    ),
+                )
+                self.assertTrue(mixed.isError)
+                self.assertIn("inactive", mixed.content[0].text)
+                change = await call(
+                    "code3",
+                    "peer_message",
+                    team_id=team["id"],
+                    kind="milestone",
+                    body="New request",
+                    request_key="mixed",
+                )
+                delivered = await call(
+                    "code3",
+                    "peer_receipts",
+                    team_id=team["id"],
+                    message_id=change["id"],
+                )
+                self.assertEqual(
+                    {r["alias"] for r in delivered["recipients"]},
+                    {"agy1", "code2", "code4"},
+                )
+                self.assertEqual((await sync("agy2"))["messages"], [])
+                await call(
+                    "code3",
+                    "peer_member",
+                    team_id=team["id"],
+                    alias="agy2",
+                    revision=2,
+                    state="active",
+                    user_instruction="User resumes agy2",
+                )
+                resumed = await sync("agy2")
+                self.assertEqual(
+                    [m["kind"] for m in resumed["messages"]], ["membership"]
+                )
 
                 async with AsyncExitStack() as duplicate_stack:
                     duplicate = await connect(duplicate_stack, "agy")

@@ -235,6 +235,15 @@ def has_task_changes(db):
     )
 
 
+def has_active_delivery_guard(db):
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='active_peer_delivery'"
+        ).fetchone()
+        is not None
+    )
+
+
 def verified_backup(store, prefix):
     """Copy the ledger into <state>/backups while the caller holds the writer lock.
 
@@ -287,6 +296,7 @@ def migrate(store):
             and has_model_history(db)
             and has_checkouts(db)
             and has_model_providers(db)
+            and has_active_delivery_guard(db)
             and db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='reset_task_checkout'"
             ).fetchone()
@@ -322,6 +332,20 @@ def migrate(store):
         db.execute("""CREATE TRIGGER IF NOT EXISTS reset_task_checkout AFTER UPDATE OF owner,state ON peer_tasks
             WHEN NEW.owner != OLD.owner OR (NEW.state='working' AND OLD.state!='working')
             BEGIN DELETE FROM task_checkouts WHERE task_id=NEW.id; END""")
+        # Already-open clients still expand broadcasts to the full roster. Reject
+        # named-only sends and skip individual inactive rows for shared events.
+        db.execute("""CREATE TRIGGER IF NOT EXISTS active_peer_delivery
+            BEFORE INSERT ON peer_deliveries
+            WHEN EXISTS (
+                SELECT 1 FROM peer_messages m JOIN peer_members p ON p.team_id=m.team_id
+                WHERE m.id=NEW.message_id AND p.member_id=NEW.recipient AND p.state!='active'
+            )
+            BEGIN
+                SELECT CASE WHEN kind IN ('direct', 'handoff')
+                    THEN RAISE(ABORT, 'Cannot send to an inactive team member')
+                    ELSE RAISE(IGNORE) END
+                FROM peer_messages WHERE id=NEW.message_id;
+            END""")
         if not has_task_changes(db):
             db.execute("""CREATE TABLE peer_task_changes(task_id TEXT NOT NULL REFERENCES peer_tasks(id),
                 revision INTEGER NOT NULL, manifest TEXT NOT NULL, created REAL NOT NULL,
