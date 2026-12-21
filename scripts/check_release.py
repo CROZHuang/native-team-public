@@ -28,6 +28,7 @@ PORTABLE_TESTS = (
     "test_workbench",
     "test_workbench_quota",
     "test_monitor_portable",
+    "test_review_wake",
     "test_update",
     "test_quota_store",
     "test_cross_session_quota",
