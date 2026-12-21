@@ -23,6 +23,19 @@ native-team ui
 
 On a new installation the team directory is empty. The last command opens the read-only workbench on the loopback address printed in the terminal. To open the page yourself, use `native-team ui --no-open`. Closing its terminal stops the server. The ledger remains on disk.
 
+**Finding a session.** The workbench shows the local session title beside the member's
+stable `@alias`. Search for either in Overview, Tasks or Activity. In the interactive
+`native-team resume` member list, press `/` to search, Enter to keep the filter, Space
+to toggle a visible member and Esc to clear the filter. While filtered, only visible
+checked members can launch. Command-line `--alias` arguments still take the original
+alias without `@`.
+
+Titles come from the bound session's local metadata (Codex rename index, agy CLI or
+Desktop summary title, or Claude Code project index custom title). Refresh after
+renaming. Missing, cleared or unavailable titles fall back to the alias. The lookup
+does not use message previews. Titles stay out of shared records, peer messages,
+session bindings and launch commands. Members with the same title remain distinct.
+
 A team opens on **Live view**. Each session is a card on a canvas: drag the canvas to pan,
 scroll or pinch to zoom, and drag a card to move it. Lines between cards show who has
 exchanged messages, tasks and team decisions, and **Replay exchanges** acts the recent ones

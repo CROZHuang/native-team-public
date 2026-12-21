@@ -9,10 +9,11 @@
   const taskStates = { ready: t("待开始"), working: t("进行中"), review: t("待评审"), accepted: t("已验收"), blocked: t("受阻"), cancelled: t("已取消") };
   const decisionStates = { pending: t("待判断"), proposed: t("待回应"), disputed: t("有异议"), agreed: t("已确定"), superseded: t("已被替代") };
   const activityTypes = { decision: t("需求与决定"), review: t("交付与评审"), result: t("交付与评审"), update: t("进展更新") };
-  const state = { teamId: "", tab: "stage", taskFilter: "all", activityFilter: "all", taskQuery: "", activityQuery: "", workflowMode: "graph", scenario: "normal", loading: false, error: "", moreLoading: false, readAt: null };
+  const state = { teamId: "", tab: "stage", taskFilter: "all", activityFilter: "all", taskQuery: "", activityQuery: "", memberQuery: "", workflowMode: "graph", scenario: "normal", loading: false, error: "", moreLoading: false, readAt: null };
   const $ = (selector) => document.querySelector(selector);
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
   const team = () => teams.find((item) => item.id === state.teamId);
+  const memberLabel = (alias) => source.memberLabel(team(), alias);
   const badge = (label, status) => `<span class="badge badge-${esc(status)}">${esc(label)}</span>`;
   const list = (items, className = "detail-list") => `<ul class="${className}">${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`;
   const detailButton = (kind, id, text, className = "text-button") => `<button type="button" class="${className}" data-detail="${esc(kind)}" data-id="${esc(id)}">${esc(text)}</button>`;
@@ -213,6 +214,7 @@
       state.taskFilter = "all";
       state.activityFilter = "all";
       state.taskQuery = "";
+      state.memberQuery = "";
       state.activityQuery = "";
     }
     state.teamId = teamId;
@@ -452,11 +454,15 @@
   }
 
   function memberRows(item) {
-    return item.members.map((member) => {
+    const query = state.memberQuery.trim().toLocaleLowerCase();
+    const matches = item.members.filter(member => source.identity(member).label.toLocaleLowerCase().includes(query));
+    if (!matches.length && query) return `<p class="muted empty-inline">${t("未找到匹配的成员")}</p>`;
+    return matches.map((member) => {
+      const { title, handle, label } = source.identity(member);
       const alertLabel = !closed(item) ? availabilityLabel(member, item) : "";
       return `
       <button class="member-row" type="button" data-detail="member" data-id="${esc(member.id)}">
-        <span class="member-identity">${memberAvatar(member)}<span><strong>${esc(member.id)}</strong><span class="provider">${esc(mascotLabel(member))}${memberModel(member) ? `<span class="member-model" title="${esc(t("模型：{0}", memberModel(member)))}">${esc(memberModel(member))}</span>` : ""}<span>${closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : t("已登记")}</span></span></span></span>
+        <span class="member-identity">${memberAvatar(member)}<span title="${esc(label)}"><strong dir="auto">${esc(title)}</strong>${handle ? `<span class="member-handle">${esc(handle)}</span>` : ""}<span class="provider">${esc(mascotLabel(member))}${memberModel(member) ? `<span class="member-model" title="${esc(t("模型：{0}", memberModel(member)))}">${esc(memberModel(member))}</span>` : ""}<span>${closed(item) ? t("历史成员") : member.state === "inactive" ? t("已停用") : t("已登记")}</span></span></span></span>
         <span class="member-work"><strong>${esc(member.lane)}</strong><span>${esc(member.current)}</span>${alertLabel ? `<span class="availability-label">${esc(alertLabel)}</span>` : ""}</span>
         <span class="member-next"><span class="field-label">${t("下一步")}</span><span>${esc(member.next)}</span><span class="report-time">${t("记录于 {0}", esc(member.reported))}</span>${!closed(item) && waitingLines(member).length ? `<span class="waiting-label">${esc(waitingLines(member).join(t("；")))}</span>` : ""}</span>
       </button>`;
@@ -500,7 +506,7 @@
   function deliveryDetails(event) {
     if (!event.deliveries?.length) return "";
     const labels = { pending: t("等待通知"), queued: t("已排入原生通知队列"), queued_warning: t("已入队，投递需核查"), failed: t("通知失败"), uncertain: t("投递情况未确认"), suppressed: t("无需再通知") };
-    return `<ul class="delivery-list">${event.deliveries.map((delivery) => `<li><strong>${esc(delivery.alias)}</strong><span>${esc(delivery.acked_at != null ? t("已确认接收 · {0}", source.date(delivery.acked_at)) : delivery.received_at != null ? t("已读取，尚未确认 · {0}", source.date(delivery.received_at)) : labels[delivery.state] || delivery.state)}</span></li>`).join("")}</ul>`;
+    return `<ul class="delivery-list">${event.deliveries.map((delivery) => `<li><strong>${esc(memberLabel(delivery.alias))}</strong><span>${esc(delivery.acked_at != null ? t("已确认接收 · {0}", source.date(delivery.acked_at)) : delivery.received_at != null ? t("已读取，尚未确认 · {0}", source.date(delivery.received_at)) : labels[delivery.state] || delivery.state)}</span></li>`).join("")}</ul>`;
   }
 
   function attentionSummary(item) {
@@ -528,10 +534,11 @@
       <section class="current-focus"><div class="focus-copy"><span class="field-label">${source.live ? t("最近一次成员更新") : t("当前推进")}</span><h2>${esc(item.current)}</h2><p><span>${t("接下来")}</span>${esc(item.next)}</p></div></section>
       ${attentionSummary(item)}
       <section class="work-section"><div class="section-heading"><div><h2>${t("成员各自的主线")}</h2><p>${t("平级协作。点击成员，查看完整报告与交接。")}</p></div><span class="section-meta">${t("{0} 位成员", item.members.length)}</span></div>
-        <div class="member-column-head" aria-hidden="true"><span>${t("成员")}</span><span>${t("当前工作")}</span><span>${t("下一步")}</span></div><div class="member-list">${memberRows(item)}</div>
+        <label class="record-search member-search" for="member-query">${t("查找成员")}<input id="member-query" type="search" value="${esc(state.memberQuery)}" placeholder="${t("会话名或 @别名")}" autocomplete="off"></label>
+        <div class="member-column-head" aria-hidden="true"><span>${t("成员")}</span><span>${t("当前工作")}</span><span>${t("下一步")}</span></div><div class="member-list" aria-live="polite">${memberRows(item)}</div>
       </section>
       <div class="overview-bottom"><section class="recent-section"><div class="section-heading"><h2>${t("最近的协作")}</h2><button class="text-button" type="button" data-go-tab="activity">${t("查看全部")}</button></div>
-        ${item.activity.length ? item.activity.slice(0, 2).map((event) => `<button type="button" class="recent-item" data-detail="event" data-id="${esc(event.id)}"><time>${esc(event.time)}</time><span><strong>${esc(event.title)}</strong><span>${esc(event.author)}</span></span></button>`).join("") : `<p class="muted empty-inline">${t("暂无共享动态。已有的检查点保存在团队记忆中。")}</p>`}
+        ${item.activity.length ? item.activity.slice(0, 2).map((event) => `<button type="button" class="recent-item" data-detail="event" data-id="${esc(event.id)}"><time>${esc(event.time)}</time><span><strong>${esc(event.title)}</strong><span>${esc(memberLabel(event.author))}</span></span></button>`).join("") : `<p class="muted empty-inline">${t("暂无共享动态。已有的检查点保存在团队记忆中。")}</p>`}
       </section><section class="checkpoint-card"><span class="field-label">${t("留给下一次继续")}</span><h2>${esc(item.memory.title)}</h2><p>${esc(item.checkpoint)}</p><button type="button" class="text-button" data-go-tab="memory">${t("打开团队记忆")}</button></section></div>`;
   }
 
@@ -545,7 +552,7 @@
 
   function matchingTasks(item) {
     const query = state.taskQuery.trim().toLocaleLowerCase();
-    return item.tasks.filter((task) => (state.taskFilter === "all" || task.state === state.taskFilter) && `${task.title} ${task.brief} ${task.owner} ${task.reviewer} ${task.result}`.toLocaleLowerCase().includes(query));
+    return item.tasks.filter((task) => (state.taskFilter === "all" || task.state === state.taskFilter) && `${task.title} ${task.brief} ${memberLabel(task.owner)} ${memberLabel(task.reviewer)} ${memberLabel(task.requester)} ${task.result}`.toLocaleLowerCase().includes(query));
   }
 
   function taskFilters(item) {
@@ -555,7 +562,7 @@
   function taskResults(item, visible) {
     const searching = Boolean(state.taskQuery.trim());
     return `${source.live ? `<p class="view-note">${t("全团队有 {0} 项未完成任务；状态数量涵盖全部历史，列表按已加载记录筛选。", item.memory.openTotal)}</p>` : ""}
-      ${visible.length ? `<div class="task-table"><div class="task-table-head" aria-hidden="true"><span>${t("任务")}</span><span>${t("执行 / 评审")}</span><span>${t("状态")}</span></div>${visible.map((task) => `<button type="button" class="task-row" data-detail="task" data-id="${esc(task.id)}"><span><strong>${esc(task.title)}</strong><span class="task-description">${esc(task.brief)}</span></span><span class="task-people"><span>${esc(task.owner)}</span><span>${t("评审 {0}", esc(task.reviewer))}</span></span>${taskStatus(task)}</button>`).join("")}</div>` : emptyContent(searching ? t("没有匹配的任务") : t("这里暂时没有任务"), searching ? t("关键词仅搜索已加载记录；试试其他词，或加载更早记录。") : state.taskFilter === "all" ? t("团队的讨论和记忆仍可查看。并非每次协作都需要创建任务。") : t("已加载记录中没有符合该状态的任务，可以切换到“全部”或加载更早记录。"))}${pagination(item, "tasks")}`;
+      ${visible.length ? `<div class="task-table"><div class="task-table-head" aria-hidden="true"><span>${t("任务")}</span><span>${t("执行 / 评审")}</span><span>${t("状态")}</span></div>${visible.map((task) => `<button type="button" class="task-row" data-detail="task" data-id="${esc(task.id)}"><span><strong>${esc(task.title)}</strong><span class="task-description">${esc(task.brief)}</span></span><span class="task-people"><span>${esc(memberLabel(task.owner))}</span><span>${t("评审 {0}", esc(memberLabel(task.reviewer)))}</span></span>${taskStatus(task)}</button>`).join("")}</div>` : emptyContent(searching ? t("没有匹配的任务") : t("这里暂时没有任务"), searching ? t("关键词仅搜索已加载记录；试试其他词，或加载更早记录。") : state.taskFilter === "all" ? t("团队的讨论和记忆仍可查看。并非每次协作都需要创建任务。") : t("已加载记录中没有符合该状态的任务，可以切换到“全部”或加载更早记录。"))}${pagination(item, "tasks")}`;
   }
 
   function renderTasks(item) {
@@ -568,7 +575,7 @@
 
   function matchingActivity(item) {
     const query = state.activityQuery.trim().toLocaleLowerCase();
-    return item.activity.filter((event) => (state.activityFilter === "all" || (state.activityFilter === "decision" ? event.type === "decision" : state.activityFilter === "attention" ? event.type === "attention" || event.delivery_attention > 0 : ["result", "review"].includes(event.type))) && `${event.title} ${event.body} ${event.author}`.toLocaleLowerCase().includes(query));
+    return item.activity.filter((event) => (state.activityFilter === "all" || (state.activityFilter === "decision" ? event.type === "decision" : state.activityFilter === "attention" ? event.type === "attention" || event.delivery_attention > 0 : ["result", "review"].includes(event.type))) && `${event.title} ${event.body} ${memberLabel(event.author)} ${(event.deliveries || []).map(d => memberLabel(d.alias)).join(" ")}`.toLocaleLowerCase().includes(query));
   }
 
   function activityFilters() {
@@ -577,7 +584,7 @@
 
   function activityResults(item, visible) {
     const searching = Boolean(state.activityQuery.trim());
-    return `${visible.length ? `<ol class="activity-feed">${visible.map((event) => `<li><time>${esc(event.time)}</time><div class="event-content"><div class="event-meta"><strong>${esc(event.author)}</strong><span>${esc(event.kindLabel || activityTypes[event.type])}</span></div>${detailButton("event", event.id, event.title, "event-title")}<p>${esc(event.body)}</p><span class="receipt-label">${esc(event.receipt)}</span>${event.delivery_attention ? badge(t("{0} 条投递需核查", event.delivery_attention), "blocked") : ""}</div></li>`).join("")}</ol>` : emptyContent(searching ? t("没有匹配的共享动态") : t("还没有这类共享动态"), searching ? t("关键词仅搜索已加载消息；试试其他词，或加载更早记录。") : t("消息出现后，可以在这里查看内容和接收情况。已读取不等于已同意或已完成。"))}${pagination(item, "activity")}`;
+    return `${visible.length ? `<ol class="activity-feed">${visible.map((event) => `<li><time>${esc(event.time)}</time><div class="event-content"><div class="event-meta"><strong>${esc(memberLabel(event.author))}</strong><span>${esc(event.kindLabel || activityTypes[event.type])}</span></div>${detailButton("event", event.id, event.title, "event-title")}<p>${esc(event.body)}</p><span class="receipt-label">${esc(event.receipt)}</span>${event.delivery_attention ? badge(t("{0} 条投递需核查", event.delivery_attention), "blocked") : ""}</div></li>`).join("")}</ol>` : emptyContent(searching ? t("没有匹配的共享动态") : t("还没有这类共享动态"), searching ? t("关键词仅搜索已加载消息；试试其他词，或加载更早记录。") : t("消息出现后，可以在这里查看内容和接收情况。已读取不等于已同意或已完成。"))}${pagination(item, "activity")}`;
   }
 
   function renderActivity(item) {
@@ -602,7 +609,7 @@
     const memory = item.memory;
     return `<div class="section-heading panel-intro"><div><h2>${t("回来时，从这里接上")}</h2><p>${t("留下结论、依据与下一步，让继续工作有起点。")}</p></div><span class="section-meta">${t("更新于 {0}", esc(memory.updated))}</span></div>
       <section class="memory-checkpoint"><span class="field-label">${source.live ? t("最新共享工作板 · 成员原文") : t("最近检查点")}</span><h3>${esc(memory.title)}</h3><p>${esc(memory.summary)}</p><div class="memory-next"><strong>${t("下一步")}</strong><p>${esc(memory.next)}</p></div></section>
-      ${source.live && memory.reportIds.length ? `<div class="memory-report-links">${memory.reportIds.map((id) => detailButton("member", id, t("{0} 的工作板", id), "outline-button")).join("")}</div>` : ""}
+      ${source.live && memory.reportIds.length ? `<div class="memory-report-links">${memory.reportIds.map((id) => detailButton("member", id, t("{0} 的工作板", memberLabel(id)), "outline-button")).join("")}</div>` : ""}
       <div class="memory-grid"><section><h3>${source.live ? t("已达成一致的决定") : t("已经确定的约束")}</h3>${memory.constraints.length ? list(memory.constraints, "memory-list") : `<p class="muted">${t("已加载记录中尚无已确认的决定。")}</p>`}</section><section><h3>${t("尚待推进")}</h3>${source.live ? `<p class="view-note">${t("全团队有 {0} 项未完成任务，此处已加载 {1} 项。", memory.openTotal, memory.open.length)}</p>` : ""}${memory.open.length ? list(memory.open, "memory-list open-items") : source.live && memory.openTotal ? `<p class="muted">${t("待办仍在更早记录中。")}</p>` : `<p class="muted">${t("没有记录中的待办任务。")}</p>`}${source.live && memory.openTotal > memory.open.length ? `<button type="button" class="text-button" data-go-tab="tasks">${t("查看任务与历史")}</button>` : ""}</section></div>
       ${item.decisions.length ? `<section class="memory-decisions"><div class="section-heading"><h3>${t("重要决定与理由")}</h3><span class="section-meta">${t("保留已确定与待讨论的区别")}</span></div>${item.decisions.map((decision) => `<button class="decision-row" type="button" data-detail="decision" data-id="${esc(decision.id)}"><span><strong>${esc(decision.title)}</strong><span>${esc(decision.summary)}</span></span>${badge(decisionStates[decision.state] || decision.state, decision.state)}</button>`).join("")}</section>` : ""}${pagination(item, "decisions")}
       <section class="memory-sources"><h3>${t("成果与依据")}</h3>${source.live ? (memory.taskIds.length ? `<div class="memory-evidence-links">${memory.taskIds.map((id) => detailButton("task", id, item.tasks.find((task) => task.id === id).title, "outline-button")).join("")}</div>` : `<p class="muted">${t("已加载记录中尚无已验收任务。")}</p>`) : list(memory.evidence, "memory-list")}<p class="view-note">${source.live ? t("来源为已有共享工作板、决定和任务证据；未生成 AI 总结。更早的任务可在“任务与评审”中继续加载。") : t("当前均为示例条目。真实接入后，这里应指向可检查的共享成果。")}</p></section>`;
@@ -704,27 +711,27 @@
       const task = item.tasks.find((entry) => entry.id === id);
       if (!task) return;
       title = task.title; label = t("任务详情");
-      body = `${taskStatus(task)}<p class="detail-lead">${esc(task.brief)}</p><dl class="people-grid"><div><dt>${t("执行成员")}</dt><dd>${esc(task.owner)}</dd></div><div><dt>${t("独立评审")}</dt><dd>${esc(task.reviewer)}</dd></div></dl>${renderManifest(task)}${task.handoff_needed || task.reviewer_handoff_needed ? `<p class="detail-note">${t("任务仍在等待原生会话完成交接；列出的成员不代表已接手。")}</p>` : ""}<section><h3>${t("怎样算完成")}</h3>${list(task.acceptance)}</section><section><h3>${t("当前报告")}</h3><p>${esc(task.result)}</p></section><section><h3>${t("证据与依据")}</h3>${task.evidence.length ? list(task.evidence) : `<p class="muted">${t("尚未提交证据。")}</p>`}</section>${source.live ? `<section><h3>${t("任务声明的写入范围")}</h3>${task.paths?.length ? list(task.paths) : `<p class="muted">${t("只读任务，没有声明写入路径。")}</p>`}</section>` : ""}<p class="detail-note">${esc(task.note)}</p>`;
+      body = `${taskStatus(task)}<p class="detail-lead">${esc(task.brief)}</p><dl class="people-grid"><div><dt>${t("执行成员")}</dt><dd>${esc(memberLabel(task.owner))}</dd></div><div><dt>${t("独立评审")}</dt><dd>${esc(memberLabel(task.reviewer))}</dd></div></dl>${renderManifest(task)}${task.handoff_needed || task.reviewer_handoff_needed ? `<p class="detail-note">${t("任务仍在等待原生会话完成交接；列出的成员不代表已接手。")}</p>` : ""}<section><h3>${t("怎样算完成")}</h3>${list(task.acceptance)}</section><section><h3>${t("当前报告")}</h3><p>${esc(task.result)}</p></section><section><h3>${t("证据与依据")}</h3>${task.evidence.length ? list(task.evidence) : `<p class="muted">${t("尚未提交证据。")}</p>`}</section>${source.live ? `<section><h3>${t("任务声明的写入范围")}</h3>${task.paths?.length ? list(task.paths) : `<p class="muted">${t("只读任务，没有声明写入路径。")}</p>`}</section>` : ""}<p class="detail-note">${esc(task.note)}</p>`;
     } else if (kind === "flow") {
       const flow = workflow.flows(item).find((entry) => entry.id === id);
       if (!flow) return;
-      title = `${flow.from} → ${flow.to}`; label = t("任务流");
+      title = `${memberLabel(flow.from)} → ${memberLabel(flow.to)}`; label = t("任务流");
       body = `<p class="detail-lead">${t("{0} · {1} 项任务", flow.kind === "request" ? t("发起成员 → 执行成员") : t("执行成员 → 独立评审"), flow.tasks.length)}</p><p class="detail-note">${t("这是当前记录的任务分工；连线本身不证明任务已开始、送达或完成。")}</p><section>${flow.tasks.map((task) => `<p>${detailButton("task", task.id, task.title)}</p>${taskStatus(task)}`).join("")}</section>`;
     } else if (kind === "msgflow") {
       const flow = workflow.messageFlows(item).find((entry) => entry.id === id);
       if (!flow) return;
-      title = `${flow.from} → ${flow.to}`; label = t("消息往来");
-      body = `<p class="detail-lead">${t("{0} · {1} 条，{2} 已读取 {3} 条", esc(workflow.messageLabels[flow.messageKind] || flow.messageKind), flow.messages.length, esc(flow.to), flow.received)}</p><p class="detail-note">${t("连线表示已记录的消息投递；已读取只代表收到了内容，不代表同意建议或完成任务。")}</p><section>${[...flow.messages].reverse().map((message) => `<p>${detailButton("event", message.id, t("消息 #{0} · {1}", message.seq, source.date(message.at)))}</p>`).join("")}</section>`;
+      title = `${memberLabel(flow.from)} → ${memberLabel(flow.to)}`; label = t("消息往来");
+      body = `<p class="detail-lead">${t("{0} · {1} 条，{2} 已读取 {3} 条", esc(workflow.messageLabels[flow.messageKind] || flow.messageKind), flow.messages.length, esc(memberLabel(flow.to)), flow.received)}</p><p class="detail-note">${t("连线表示已记录的消息投递；已读取只代表收到了内容，不代表同意建议或完成任务。")}</p><section>${[...flow.messages].reverse().map((message) => `<p>${detailButton("event", message.id, t("消息 #{0} · {1}", message.seq, source.date(message.at)))}</p>`).join("")}</section>`;
     } else if (kind === "member") {
       const member = item.members.find((entry) => entry.id === id);
       if (!member) return;
-      title = member.id; label = t("成员主线");
-      body = `<p class="detail-lead">${esc(mascotLabel(member))} · ${esc(member.lane)}</p>${declarationNote(member)}${memberModelLine(member, item)}<p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => w.alias + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
+      title = source.identity(member).label; label = t("成员主线");
+      body = `<p class="detail-lead">${esc(mascotLabel(member))} · ${esc(member.lane)}</p>${declarationNote(member)}${memberModelLine(member, item)}<p class="detail-note">${closed(item) ? t("团队已结束；下列为保留的历史报告。") : item.state === "paused" ? t("团队已暂停；成员登记不代表正在执行。") : t("以下是成员报告的工作，不是终端在线监测。")}</p><section><h3>${t("当前工作")}</h3><p>${esc(member.current)}</p></section><section><h3>${t("下一步")}</h3><p>${esc(member.next)}</p></section>${memberAvailabilityDetail(member, item)}${member.checkout ? `<section><h3>${t("工作目录")}</h3><p>${esc(member.checkout)} ${esc(member.branch || "")}</p>${member.merge_warnings?.length ? `<strong>${t("合并时需复核")}</strong>${list(member.merge_warnings.map(w => memberLabel(w.alias) + " · " + w.paths.join(", ")))}` : ""}</section>` : ""}<section><h3>${t("阻塞与等待")}</h3><p>${esc(member.blockers)}</p></section><section><h3>${t("交接")}</h3><p>${esc(member.handoff)}</p></section>${member.task ? detailButton("task", member.task, t("查看相关任务"), "outline-button") : ""}<p class="view-note">${t("{0}：{1}", source.live ? t("工作板时间") : t("示例报告时间"), esc(member.reported))}</p>`;
     } else if (kind === "decision") {
       const decision = item.decisions.find((entry) => entry.id === id);
       if (!decision) return;
       title = decision.title; label = t("共同决定");
-      body = `${badge(decisionStates[decision.state] || decision.state, decision.state)}<p class="detail-lead">${esc(decision.summary)}</p>${decision.author ? `<p class="view-note">${t("提议成员：{0}", esc(decision.author))}</p>` : ""}<section><h3>${source.live ? t("提议内容") : t("为什么提出")}</h3><p>${esc(decision.reason)}</p></section>${decision.authority ? `<section><h3>${t("记录的用户指示")}</h3><p>${esc(decision.authority)}</p></section>` : ""}${decision.options.length ? `<section><h3>${t("讨论中的选择")}</h3>${list(decision.options)}</section>` : ""}<section><h3>${t("当前回应")}</h3><p>${esc(decision.responses)}</p></section><p class="detail-note">${source.live ? t("页面只展示已记录的提议和回应。查看不会提交决定，也不代表成员同意。") : t("这是只读示例。此处没有提交决定；真实操作应保留明确的用户意图和成员回应。")}</p>`;
+      body = `${badge(decisionStates[decision.state] || decision.state, decision.state)}<p class="detail-lead">${esc(decision.summary)}</p>${decision.author ? `<p class="view-note">${t("提议成员：{0}", esc(memberLabel(decision.author)))}</p>` : ""}<section><h3>${source.live ? t("提议内容") : t("为什么提出")}</h3><p>${esc(decision.reason)}</p></section>${decision.authority ? `<section><h3>${t("记录的用户指示")}</h3><p>${esc(decision.authority)}</p></section>` : ""}${decision.options.length ? `<section><h3>${t("讨论中的选择")}</h3>${list(decision.options)}</section>` : ""}<section><h3>${t("当前回应")}</h3><p>${esc(decision.responses)}</p></section><p class="detail-note">${source.live ? t("页面只展示已记录的提议和回应。查看不会提交决定，也不代表成员同意。") : t("这是只读示例。此处没有提交决定；真实操作应保留明确的用户意图和成员回应。")}</p>`;
     } else if (kind === "event") {
       const event = item.activity.find((entry) => entry.id === id) || item.activityExtra?.[id];
       const seq = event ? null : item.workflow?.messages?.find((message) => message.id === id)?.seq;
@@ -753,7 +760,7 @@
         body = `<p class="detail-lead">${t("这条消息不在当前可读取的记录中。")}</p><p class="detail-note">${t("请刷新记录后再试；工作台只读，不会补写缺失的内容。")}</p>`;
       } else {
       title = event.title;
-      body = `<p class="detail-lead">${esc(event.author)} · ${esc(event.time)}</p><section><p>${esc(event.body)}</p></section><div class="receipt-box"><strong>${esc(event.receipt)}</strong>${deliveryDetails(event)}<p>${t("读取只代表收到了内容，不代表同意建议或完成任务。")}</p></div>${event.target ? detailButton(event.targetType, event.target, t("查看相关记录"), "outline-button") : ""}`;
+      body = `<p class="detail-lead">${esc(memberLabel(event.author))} · ${esc(event.time)}</p><section><p>${esc(event.body)}</p></section><div class="receipt-box"><strong>${esc(event.receipt)}</strong>${deliveryDetails(event)}<p>${t("读取只代表收到了内容，不代表同意建议或完成任务。")}</p></div>${event.target ? detailButton(event.targetType, event.target, t("查看相关记录"), "outline-button") : ""}`;
       }
     } else if (kind === "memory") {
       title = item.memory.title; label = t("团队检查点");
@@ -812,6 +819,11 @@
   });
   $("#team-search").addEventListener("input", renderDirectory);
   function searchInput(event) {
+    if (event.target.id === "member-query") {
+      state.memberQuery = event.target.value;
+      if (!event.isComposing) $("#panel-overview .member-list").innerHTML = memberRows(team());
+      return;
+    }
     if (event.target.id === "task-query") state.taskQuery = event.target.value;
     else if (event.target.id === "activity-query") state.activityQuery = event.target.value;
     else return;

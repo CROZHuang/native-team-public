@@ -156,6 +156,85 @@ const liveTeam = {
   ] }
 };
 
+test("session titles are display-only, searchable and refreshed without moving identities", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER });
+  try {
+    const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width: 1280, height: 900 } });
+    const fixture = structuredClone(liveTeam);
+    const title = "模型 review <img src=x> {0}";
+    fixture.members[0].session_title = fixture.members[1].session_title = title;
+    fixture.members[2].session_title = "cho";
+    fixture.activity.items[0].deliveries = [{ alias: "ben", state: "pending" }];
+    await context.route("**/*", async route => {
+      const { hostname, pathname } = new URL(route.request().url());
+      assert.equal(hostname, "127.0.0.1");
+      if (pathname === "/config.js") return route.fulfill({ contentType: "text/javascript", body: 'window.nativeTeamMode = "live";' });
+      if (pathname === "/api/teams") return route.fulfill({ json: { teams: [fixture], read_at: fixture.read_at } });
+      if (pathname === "/api/teams/live") return route.fulfill({ json: fixture });
+      if (pathname === "/api/quota") return route.fulfill({ json: { providers: {} } });
+      const file = pathname === "/" ? "index.html" : pathname.slice(1);
+      if (!Object.hasOwn(files, file)) return route.fulfill({ status: 404, body: "" });
+      return route.fulfill({ body: await readFile(path.join(assets, file)), contentType: files[file] + "; charset=utf-8" });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5000);
+    const errors = [];
+    page.on("pageerror", err => errors.push(err.message));
+    await page.goto("http://127.0.0.1:31243/");
+    const seat = page.locator('.seat[data-seat="ada"]');
+    const name = seat.locator(".seat-name");
+    assert.equal(await name.textContent(), title);
+    assert.equal(await seat.locator(".seat-handle").textContent(), "@ada");
+    assert.equal(await page.locator('.seat[data-seat="ben"] .seat-handle').textContent(), "@ben");
+    assert.equal(await page.locator('.seat[data-seat="cho"] .seat-name').textContent(), "@cho");
+    assert.equal(await page.locator('.seat[data-seat="cho"] .seat-handle').count(), 0);
+    assert.equal(await page.locator(".seat img").count(), 0);
+    const position = await seat.evaluate(node => node.style.transform);
+    await seat.click();
+    assert.equal(await page.locator("#detail-title").textContent(), title + " (@ada)");
+    await page.locator("#close-detail").click();
+    await page.locator("#tab-overview").click();
+    const query = page.locator("#member-query");
+    await query.fill("REVIEW");
+    assert.equal(await page.locator(".member-row").count(), 2);
+    await query.fill("@ben");
+    assert.equal(await page.locator(".member-row").getAttribute("data-id"), "ben");
+    await query.fill("missing");
+    assert.equal(await page.locator(".member-row").count(), 0);
+    await query.fill("");
+    assert.equal(await page.locator(".member-row").count(), 3);
+    await page.locator("#tab-tasks").click();
+    await page.locator("#task-query").fill("模型");
+    assert.ok((await page.locator(".task-people").first().textContent()).includes(title + " (@ada)"));
+    await page.locator("#task-query").fill("@ben");
+    assert.equal(await page.locator(".task-row").getAttribute("data-id"), "t3");
+    await page.locator("#tab-activity").click();
+    await page.locator("#activity-query").fill("@ben");
+    await page.locator(".event-title").click();
+    assert.equal(await page.locator(".delivery-list strong").textContent(), title + " (@ben)");
+    await page.locator("#close-detail").click();
+    await page.locator("#tab-workflow").click();
+    assert.ok((await page.locator('.workflow-node[data-id="ada"]').getAttribute("aria-label")).includes(title + " (@ada)"));
+    await page.locator("#tab-stage").click();
+    fixture.members[0].session_title = "New title";
+    await page.locator("#refresh-button").click();
+    await name.filter({ hasText: "New title" }).waitFor();
+    assert.equal(await seat.evaluate(node => node.style.transform), position);
+    delete fixture.members[0].session_title;
+    await page.locator("#refresh-button").click();
+    await page.locator('.seat[data-seat="ada"] .seat-name', { hasText: "@ada" }).waitFor();
+    assert.equal(await seat.locator(".seat-handle").count(), 0);
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("New title")), false);
+    await page.setViewportSize({ width: 390, height: 810 });
+    await page.locator("#tab-overview").click();
+    await page.locator('.member-row[data-id="ben"]').waitFor();
+    assert.ok(await page.locator(".member-row").evaluateAll(rows => rows.every(node => node.scrollWidth <= node.clientWidth + 1)));
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 let liveReads = 0;
 test("live view shows the record and keeps a drag apart from a click", async () => {
   const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER });
@@ -245,7 +324,7 @@ test("live view shows the record and keeps a drag apart from a click", async () 
     await scrubTo(1);
     assert.equal(await page.locator(".seat.seat-unjoined").count(), 0);
     assert.equal(await page.locator('.arc-group[data-to="ben"]').isVisible(), true);
-    assert.equal(await page.locator(".caption-open").textContent(), "ada 把 ben 加入团队");
+    assert.equal(await page.locator(".caption-open").textContent(), "@ada 把 @ben 加入团队");
     assert.equal(await page.locator(".caption-open").getAttribute("data-detail"), "member");
     assert.equal(await page.locator(".tick-member").count(), 1);
     // Older history is not loaded, so the shared totals of that moment are not claimed.
@@ -726,7 +805,7 @@ test("a declared model family draws its mascot and keeps the client's quota rule
     const familyTeam = {
       id: "family", name: "Families", project: "/sample", purpose: "A sample", state: "active", read_at: 1700000000,
       members: [
-        { alias: "owl", provider: "deepseek", state: "active", availability: free, model_provider: declared("qwen") },
+        { alias: "owl", session_title: "Planning", provider: "deepseek", state: "active", availability: free, model_provider: declared("qwen") },
         { alias: "hub", provider: "deepseek", state: "active", availability: free, model_provider: declared("relay") },
         { alias: "whale", provider: "deepseek", state: "active", availability: free },
         { alias: "cat", provider: "codex", state: "active", availability: free, model_provider: declared("openai", "openai") }
@@ -761,6 +840,7 @@ test("a declared model family draws its mascot and keeps the client's quota rule
       ["qwen:Qwen", "other:API relay", "dsh:DeepSeek", "codex:Codex"]
     );
     await page.locator('.member-row[data-id="owl"]').click();
+    assert.equal(await page.locator("#detail-title").textContent(), "Planning (@owl)");
     const detail = await page.locator("#detail-content").textContent();
     assert.ok(detail.includes("Qwen is declared in the connection config, not read from the model; connected through Codex CLI (API key)."), detail);
     // No quota policy travels with a declared family, so the drawer makes no claim about weekly limits.
@@ -773,8 +853,13 @@ test("a declared model family draws its mascot and keeps the client's quota rule
     await page.locator('.member-row[data-id="cat"]').click();
     assert.equal((await page.locator("#detail-content").textContent()).includes("declared in the connection config"), false);
     await page.getByRole("button", { name: "Close details" }).click();
+    await page.locator("#tab-workflow").click();
+    const node = page.locator('.workflow-node[data-id="owl"]');
+    assert.match(await node.getAttribute("aria-label"), /Planning \(@owl\) · Qwen/);
     await page.getByRole("tab", { name: "Live view" }).click();
     await page.locator('.seat[data-seat="hub"] .bot').waitFor();
+    assert.equal(await page.locator('.seat[data-seat="owl"] .seat-name').textContent(), "Planning");
+    assert.equal(await page.locator('.seat[data-seat="owl"] .seat-handle').textContent(), "@owl");
     for (const [alias, kind] of [["owl", "qwen"], ["hub", "other"], ["whale", "dsh"], ["cat", "codex"]]) {
       const seat = page.locator(`.seat[data-seat="${alias}"]`);
       assert.equal(await seat.getAttribute("data-provider"), kind, alias);
