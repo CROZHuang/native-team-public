@@ -97,7 +97,12 @@ def register(mcp, peers, actor):
         request_key: str,
         recipients: list[str] | None = None,
     ) -> dict:
-        """Send direct/handoff to named active peers. Milestone/blocker may name peers or broadcast. User instructions always broadcast. Any inactive name rejects the send. Broadcasts skip inactive peers. Keep private transcripts out."""
+        """Send direct/handoff to named active peers. Milestone/blocker may name peers or broadcast. User instructions always broadcast. Any inactive name rejects the send. Broadcasts skip inactive peers. Keep private transcripts out.
+
+        For urgent stops or redirection use blocker or targeted handoff. Codex
+        can wait up to 30 seconds before waking for direct, user_instruction
+        or routine milestone messages. Recipients can read them immediately.
+        """
         who = current()
         return with_alert(
             who, peers.message(who, team_id, kind, body, request_key, recipients)

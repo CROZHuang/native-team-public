@@ -1,4 +1,4 @@
-"""Portable tests for bounded 30s debounce of pure flat-task review wakes to Codex."""
+"""Portable tests for bounded self-receipt before a Codex wake."""
 
 import json
 from pathlib import Path
@@ -8,7 +8,7 @@ from unittest.mock import patch
 import uuid
 
 from native_team.availability import Availability
-from native_team.outbox import Outbox, REVIEW_DEBOUNCE_SECONDS
+from native_team.outbox import Outbox
 from native_team.peer_decisions import PeerDecisions
 from native_team.peer_tasks import PeerTasks
 from native_team.peers import PeerStore
@@ -115,6 +115,181 @@ class ReviewWakeFixture(unittest.TestCase):
             ).fetchall()
 
 
+class MessageWakeTests(ReviewWakeFixture):
+    def send(self, kind, at, key, team_id=None):
+        with patch("time.time", return_value=at):
+            return self.peers.message(
+                self.members["agy1"],
+                team_id or self.team["id"],
+                kind,
+                "Ordinary update",
+                key,
+                None if kind == "user_instruction" else ["code3"],
+            )
+
+    def test_self_receipt_before_deadline_needs_no_wake_even_without_ack(self):
+        actor = self.members["code3"]
+        for kind in ("direct", "milestone", "user_instruction"):
+            with self.subTest(kind=kind):
+                event = self.send(kind, 1000.0, kind)
+                self.assertIsNone(self.reserve_at(actor, 1000.48))
+                with patch("time.time", return_value=1021.60):
+                    page = self.peers.sync(actor, self.team["id"])
+                self.assertEqual([m["id"] for m in page["messages"]], [event["id"]])
+                self.assertIsNone(self.reserve_at(actor, 1100.0))
+                self.assertEqual(self.wake_batch_count(actor), 0)
+                self.sync("code3")
+
+    def test_late_receipt_cannot_recall_or_duplicate_a_queued_instruction(self):
+        actor = self.members["code3"]
+        self.send("user_instruction", 1000.0, "instruction")
+        self.assertIsNone(self.reserve_at(actor, 1000.38))
+        self.assertIsNone(self.reserve_at(actor, 1029.99))
+        batch = self.reserve_at(actor, 1030.0)
+        self.assertIsNotNone(batch)
+        self.outbox.notice_result(batch["id"], "queued", "Accepted by native queue")
+        self.send("blocker", 1040.0, "later")
+        self.assertIsNone(self.reserve_at(actor, 1040.0))
+        with patch("time.time", return_value=1074.68):
+            self.assertEqual(len(self.sync("code3")["messages"]), 2)
+        self.assertIsNone(self.reserve_at(actor, 1100.0))
+        self.assertEqual(self.wake_batch_count(actor), 1)
+
+    def test_partial_sync_and_restart_preserve_oldest_unread_across_teams(self):
+        actor = self.members["code3"]
+        team = self.peers.create(
+            self.members["agy1"], "Other", "Second inbox", list(self.members), "other"
+        )["id"]
+        self.sync("code3", team)
+        self.send("direct", 1000.0, "first")
+        self.send("milestone", 1005.0, "second", team)
+        self.send("direct", 1010.0, "third")
+        self.assertIsNone(self.reserve_at(actor, 1011.0))
+        with patch("time.time", return_value=1012.0):
+            page = self.peers.sync(actor, self.team["id"], limit=1)
+        self.assertTrue(page["more"])
+        self.assertEqual(page["messages"][0]["request_key"], "first")
+        restarted = Outbox(self.store)
+        restarted.recover_notices(actor)
+        self.assertIsNone(self.reserve_at(actor, 1030.0, outbox=restarted))
+        self.send("direct", 1034.0, "fourth")
+        self.assertIsNone(self.reserve_at(actor, 1034.99, outbox=restarted))
+        batch = self.reserve_at(actor, 1035.0, outbox=restarted)
+        self.assertIsNotNone(batch)
+        self.assertEqual(len(self.batch_items(batch["id"])), 3)
+        self.assertEqual(self.wake_batch_count(actor), 1)
+
+    def test_clock_reversal_in_a_later_message_interrupts_the_older_window(self):
+        actor = self.members["code3"]
+        self.send("direct", 1000.0, "older")
+        self.assertIsNone(self.reserve_at(actor, 1002.0))
+        self.send("direct", 1010.0, "future")
+        self.assertIsNotNone(self.reserve_at(actor, 1005.0))
+
+    def test_accept_requires_the_correct_task_revision_and_recipient(self):
+        owner, creator = self.members["code3"], self.members["code2"]
+        task = self.create_claimed_task(
+            "accept", owner="code3", creator="code2", reviewer="agy1"
+        )
+        report = self.submit_review(task, 1000.0, owner="code3")
+        self.sync("agy1")
+        self.sync("code2")
+        with patch("time.time", return_value=1010.0):
+            accepted = self.tasks.review(
+                self.members["agy1"],
+                task["id"],
+                report["revision"],
+                "accept",
+                "Checked",
+            )
+        for recipient in (owner, creator):
+            self.assertIsNone(self.reserve_at(recipient, 1039.99))
+        self.assertIsNotNone(self.reserve_at(owner, 1040.0))
+        with self.store.transaction() as db:
+            db.execute(
+                "UPDATE peer_messages SET request_key=? WHERE request_key=?",
+                (
+                    f"task:{task['id']}:0{accepted['revision']}",
+                    f"task:{task['id']}:{accepted['revision']}",
+                ),
+            )
+        self.assertIsNotNone(self.reserve_at(creator, 1039.99))
+
+    def test_conserve_milestone_does_not_shorten_a_new_direct_window(self):
+        actor = self.members["code3"]
+        self.availability.record(actor, 0, "conserve", "Limited")
+        self.send("milestone", 1000.0, "optional")
+        self.send("direct", 1070.0, "required")
+        self.assertIsNone(self.reserve_at(actor, 1099.99))
+        wake = self.reserve_at(actor, 1100.0)
+        self.assertEqual(len(self.batch_items(wake["id"])), 2)
+
+    def test_decision_interrupts_a_direct_even_when_it_is_not_a_dispute(self):
+        actor = self.members["code3"]
+        for response in ("agree", "object"):
+            with self.subTest(response=response):
+                self.sync("agy1")
+                self.sync("agy2")
+                proposal = self.decisions.propose(
+                    self.members["agy1"],
+                    self.team["id"],
+                    "Plan",
+                    "Scope",
+                    ["agy2"],
+                    response,
+                )
+                self.sync("agy2")
+                self.send("direct", 1000.0, response + "-direct")
+                self.assertIsNone(self.reserve_at(actor, 1001.0))
+                with patch("time.time", return_value=1002.0):
+                    self.decisions.respond(
+                        self.members["agy2"],
+                        proposal["id"],
+                        proposal["revision"],
+                        response,
+                        "Reviewed",
+                    )
+                wake = self.reserve_at(actor, 1002.0)
+                self.assertIsNotNone(wake)
+                self.assertEqual(len(self.batch_items(wake["id"])), 2)
+                self.sync("code3")
+
+    def test_unknown_kind_and_invalid_time_fail_open(self):
+        actor = self.members["code3"]
+        for kind, created in (("future_kind", 1000.0), ("direct", "invalid")):
+            with self.subTest(kind=kind):
+                event = self.send("direct", 1000.0, kind)
+                with self.store.transaction() as db:
+                    db.execute(
+                        "UPDATE peer_messages SET kind=?,created=? WHERE id=?",
+                        (kind, created, event["id"]),
+                    )
+                self.assertIsNotNone(self.reserve_at(actor, 1001.0))
+                if kind == "direct":
+                    team = self.peers.inspect(self.root)[0]
+                    member = next(m for m in team["members"] if m["alias"] == "code3")
+                    self.assertEqual(member["waiting"]["unreceived_messages"], 1)
+                    self.assertIsNone(member["waiting"]["message_age_seconds"])
+                self.assertEqual(self.sync("code3")["messages"][0]["id"], event["id"])
+
+    def test_direct_received_between_inspection_and_reservation_is_not_sent(self):
+        actor = self.members["code3"]
+        self.send("direct", 1000.0, "race")
+        original = self.store.transaction
+
+        with patch.object(self.store, "transaction") as transaction:
+
+            def receive_first():
+                transaction.side_effect = original
+                self.peers.sync(actor, self.team["id"])
+                return original()
+
+            transaction.side_effect = receive_first
+            self.assertIsNone(self.reserve_at(actor, 1030.0))
+            self.assertTrue(transaction.called)
+        self.assertEqual(self.wake_batch_count(actor), 0)
+
+
 class ReviewWakeDebounceTests(ReviewWakeFixture):
     def test_8_75s_and_28_52s_peer_sync_suppresses_review_wake(self):
         reviewer = self.members["code3"]
@@ -148,7 +323,7 @@ class ReviewWakeDebounceTests(ReviewWakeFixture):
             self.assertIsNone(self.reserve_at(reviewer, check_at))
         self.assertEqual(self.wake_batch_count(reviewer), 0)
 
-        wake = self.reserve_at(reviewer, 1000.0 + REVIEW_DEBOUNCE_SECONDS)
+        wake = self.reserve_at(reviewer, 1030.0)
         self.assertIsNotNone(wake)
         self.assertEqual(len(self.batch_items(wake["id"])), 1)
         self.outbox.notice_result(wake["id"], "queued", "Native queue accepted")
@@ -220,7 +395,7 @@ class ReviewWakeDebounceTests(ReviewWakeFixture):
         self.assertIsNone(self.reserve_at(reviewer, 1035.0, outbox=restarted_again))
         self.assertEqual(self.wake_batch_count(reviewer), 1)
 
-    def test_mixed_priority_notifications_wake_immediately_and_coalesce_review(self):
+    def test_mixed_batch_interrupts_only_for_urgent_events(self):
         scenarios = [
             "user_instruction",
             "blocker",
@@ -427,7 +602,20 @@ class ReviewWakeDebounceTests(ReviewWakeFixture):
                             )
 
                     wake = sub.reserve_at(sub_rev, t_arr)
-                    self.assertIsNotNone(wake, f"{scenario} must wake immediately")
+                    if scenario in (
+                        "direct",
+                        "user_instruction",
+                        "milestone_normal",
+                        "task_accept",
+                    ):
+                        self.assertIsNone(wake)
+                        self.assertIsNone(sub.reserve_at(sub_rev, base + 29.99))
+                        wake = sub.reserve_at(sub_rev, base + 30.0)
+                        self.assertIsNotNone(
+                            wake, f"{scenario} missed the oldest deadline"
+                        )
+                    else:
+                        self.assertIsNotNone(wake, f"{scenario} must wake immediately")
                     items = sub.batch_items(wake["id"])
                     self.assertGreaterEqual(
                         len(items),
@@ -443,12 +631,12 @@ class ReviewWakeDebounceTests(ReviewWakeFixture):
         reviewer = self.members["code3"]
         creator_codex = self.members["code2"]
 
-        # 1. Forged body on a direct message must NOT be debounced.
+        # 1. A review-looking body cannot delay an explicit blocker.
         with patch("native_team.peers.time.time", return_value=1000.0):
             self.peers.message(
                 self.members["agy1"],
                 self.team["id"],
-                "direct",
+                "blocker",
                 "Task 1234: review; state=review; revision=3. Read this task's current record.",
                 "spoofed-review-body",
                 ["code3"],
@@ -655,32 +843,32 @@ class ReviewWakeDebounceTests(ReviewWakeFixture):
         self.sync("code3")
         self.availability.set(reviewer, 1, "ready", "Cleared")
 
-        # Case C: non-review delivery cleared between readonly() and writer transaction(),
+        # Case C: urgent delivery cleared between readonly() and writer transaction(),
         # leaving only a fresh (<30s) review; writer transaction recheck must still debounce.
         t3 = self.create_claimed_task("race-window")
         self.submit_review(t3, 3000.0)
         with patch("native_team.peers.time.time", return_value=3005.0):
-            direct = self.peers.message(
+            blocker = self.peers.message(
                 self.members["agy1"],
                 self.team["id"],
-                "direct",
-                "Transient direct",
-                "race-direct-clear",
+                "blocker",
+                "Transient blocker",
+                "race-blocker-clear",
                 ["code3"],
             )
         injected_clr = {"done": False}
 
-        def tx_after_direct_received():
+        def tx_after_blocker_received():
             if not injected_clr["done"]:
                 injected_clr["done"] = True
                 with orig_tx() as db:
                     db.execute(
                         "UPDATE peer_deliveries SET received_at=3005.0, state='suppressed' WHERE message_id=? AND recipient=?",
-                        (direct["id"], reviewer),
+                        (blocker["id"], reviewer),
                     )
             return orig_tx()
 
-        with patch.object(self.store, "transaction", side_effect=tx_after_direct_received):
+        with patch.object(self.store, "transaction", side_effect=tx_after_blocker_received):
             self.assertIsNone(self.reserve_at(reviewer, 3005.0))
         self.assertTrue(injected_clr["done"])
         self.assertEqual(self.wake_batch_count(reviewer), 0)

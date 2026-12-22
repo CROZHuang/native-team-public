@@ -257,7 +257,9 @@ def member_progress(db, team, actor, *, now=None):
     """Keep unread messages distinct from tasks awaiting an action after being read."""
     stamp = time.time() if now is None else now
     messages = db.execute(
-        "SELECT count(*),min(m.created) FROM peer_deliveries d JOIN peer_messages m ON m.id=d.message_id "
+        # A malformed timestamp cannot tell us the age, but the unread item still counts.
+        "SELECT count(*),min(CASE WHEN typeof(m.created) IN ('integer','real') THEN m.created END) "
+        "FROM peer_deliveries d JOIN peer_messages m ON m.id=d.message_id "
         "WHERE m.team_id=? AND d.recipient=? AND d.received_at IS NULL AND m.kind IN ('direct','handoff','blocker','user_instruction','lifecycle','quota')",
         (team, actor),
     ).fetchone()

@@ -8,30 +8,32 @@ from .schema import available, has_native_quota
 from .store import TeamError, new_id
 from .availability import read_availability
 
-# The oldest unread review fixes the deadline, including across monitor restarts.
-REVIEW_DEBOUNCE_SECONDS = 30.0
+# Only ordinary updates can wait for the current conversation to read them.
+SELF_RECEIPT_SECONDS = 30.0
+ORDINARY_MESSAGES = frozenset({"direct", "user_instruction", "milestone"})
 
 
-def _review_report_created(db, actor, row):
-    """Recognize task reports by the event key written by PeerTasks._record."""
+def _can_wait_for_receipt(db, actor, row):
+    """Keep urgent and unrecognized events immediate, independent of message text."""
     if row["kind"] != "task":
-        return None
+        return row["kind"] in ORDINARY_MESSAGES
+    # Resolve the exact event written by PeerTasks._record in this team.
     key = row["request_key"]
     if not isinstance(key, str) or not key.startswith("task:"):
-        return None
+        return False
     task_id, _, revision = key[5:].partition(":")
     # Bind the revision as text. Unknown or noncanonical keys should wake normally,
     # even if their revision would overflow a SQLite integer.
-    report = db.execute(
+    event = db.execute(
         """SELECT h.revision FROM peer_task_history h
            JOIN peer_tasks t ON t.id=h.task_id
-           WHERE h.task_id=? AND h.revision=? AND h.kind='review'
-             AND t.team_id=? AND t.reviewer=? AND t.reviewer_handoff_needed=0""",
-        (task_id, revision, row["team_id"], actor),
+           WHERE h.task_id=? AND h.revision=? AND t.team_id=?
+             AND ((h.kind='review' AND t.reviewer=? AND t.reviewer_handoff_needed=0)
+               OR (h.kind='accept' AND t.state='accepted' AND t.revision=h.revision
+                   AND ? IN (t.owner, t.created_by)))""",
+        (task_id, revision, row["team_id"], actor, actor),
     ).fetchone()
-    if report is None or str(report["revision"]) != revision:
-        return None
-    return row["msg_created"]
+    return event is not None and str(event["revision"]) == revision
 
 
 def _defer_peer_wake(db, actor, availability, legacy, peers, stamp):
@@ -39,20 +41,19 @@ def _defer_peer_wake(db, actor, availability, legacy, peers, stamp):
     if legacy:
         return False
     conserve = availability["posture"] == "conserve"
-    earliest = None
     for row in peers:
         if conserve and row["kind"] == "milestone":
             continue  # Retain FYIs for the next actionable wake.
-        created = _review_report_created(db, actor, row)
+        created = row["msg_created"]
         if not isinstance(created, (int, float)):
             return False
-        if earliest is None or created < earliest:
-            earliest = created
-    if earliest is None:
-        return True  # No actionable delivery.
-    # _after_latest_ack can advance an event by about 20 ms for ordering.
-    # A larger clock reversal must not leave an unread review waiting indefinitely.
-    return -0.021 <= stamp - earliest < REVIEW_DEBOUNCE_SECONDS
+        # Each unread event has its own fixed deadline, even across teams and
+        # restarts. Allow only the ~20 ms ordering adjustment by _after_latest_ack.
+        if not -0.021 <= stamp - created < SELF_RECEIPT_SECONDS:
+            return False
+        if not _can_wait_for_receipt(db, actor, row):
+            return False
+    return True
 
 
 def _codex_reset_still_ahead(db, actor, availability, stamp):
@@ -161,7 +162,7 @@ class Outbox:
         with self.store.transaction() as db:
             member = self.store.member(db, actor, "codex")
             # Recheck under the same writer transaction that reserves the send. A cooldown,
-            # peer_sync receipt, or newly eligible review window arriving between inspections
+            # peer_sync receipt, or change in the oldest unread event between inspections
             # must be decided atomically before inserting a wake batch.
             stamp = time.time()
             availability = read_availability(db, actor, now=stamp)

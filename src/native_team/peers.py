@@ -28,7 +28,8 @@ def _team_event_floor(db, team_id):
             UNION ALL SELECT MAX(h.created) FROM peer_task_history h JOIN peer_tasks t ON t.id=h.task_id WHERE t.team_id=?
             UNION ALL SELECT MAX(created) FROM peer_decisions WHERE team_id=?
             UNION ALL SELECT MAX(v.updated) FROM peer_votes v JOIN peer_decisions d ON d.id=v.decision_id WHERE d.team_id=?
-            UNION ALL SELECT MAX(created) FROM peer_messages WHERE team_id=?
+            UNION ALL SELECT MAX(created) FROM peer_messages
+                WHERE team_id=? AND typeof(created) IN ('integer','real')
         )""",
         (team_id, team_id, team_id, team_id, team_id),
     ).fetchone()[0]

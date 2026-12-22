@@ -202,14 +202,20 @@ to inactive peers. For milestones and blockers they can report success after ski
 inactive names. Check `peer_receipts` before retrying. A key cannot be reused to
 change the audience of an earlier delivery.
 
-For a Codex reviewer, the monitor gives the current conversation 30 seconds to
-receive a new task report through `peer_sync` before queuing a wake-up. The
-report is visible immediately. The window starts at the oldest unread review
-and survives a monitor restart. If a review is still unread, the next eligible
-monitor pass queues one wake-up for the batch. A direct message, blocker,
-reviewer handoff or other urgent work can trigger the wake-up sooner. Existing
-holds still apply. A wake-up already accepted by the native queue cannot be
-recalled.
+In a flat team, a Codex recipient can read ordinary messages immediately with
+`peer_sync`. The monitor waits up to 30 seconds before waking Codex for a
+`direct`, `user_instruction`, routine `milestone`, task report to its reviewer
+or acceptance notice to its owner or creator. Each unread delivery keeps its
+original deadline across restarts. Reading a page removes only those messages
+from consideration. The first deadline across teams triggers one combined
+wake on the next eligible monitor pass.
+
+For urgent stops or changes of direction, send a `blocker` or a targeted
+`handoff`. Both bypass the delay, as do assignments, revisions, escalations,
+cancellations, membership changes and decisions. Message text never determines
+urgency. Quota holds and inactive membership still apply. In conserve mode,
+milestones alone wait for other work. A wake already reserved for the native
+queue can still arrive after the message has been read.
 
 DeepSeek Harness connects through a session plugin, not through its general MCP settings. `dsh web` shares one MCP connection between all conversations of a profile and does not tell the server which conversation is calling, so a server added there would let every conversation of that profile act as the member that joined. Native Team therefore refuses a `--client dsh` join that the plugin did not start. Follow the [setup guide](integrations/dsh/README.md): use a dedicated dsh profile, record the one approved conversation in a private `dsh-bindings.json` in the state directory, and load `integrations/dsh/session.mjs`, which starts `native-team mcp --client dsh` for that conversation only. The binding needs that conversation's session ID: in DSH 0.3.0-rc.2 the conversation title menu offers Copy Session ID. Save `dsh-bindings.json` as UTF-8 without a byte order mark. A new conversation, a fork or a subagent gets no Native Team tools. Use the plugin from the same checkout or archive you installed. If `native-team version` shows a commit, match it. If it says unknown and the original source is unavailable, reinstall both from one known revision. `native-team update` does not copy the plugin. The plugin was tested with DSH 0.3.0-rc.2 and Node 22 on Linux, and the compatibility workflow checks only the server side of this boundary; the two local checks in the guide need the Python environment at `.venv/bin` in the repository root. It separates conversations inside the client; it does not protect against other programs running under the same OS account. In this release DeepSeek Harness reads its inbox by hand: there is no background wait or recovery watch, so it runs `peer_sync` at the start of each turn and teammates wait for that turn. Native Team collects no quota reading for it (its posture stays unknown, and a manual pause still works), shows a model only when one is verified, and `native-team resume` never launches it. The installer does not write any DeepSeek Harness settings.
 

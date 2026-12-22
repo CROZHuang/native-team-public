@@ -7,6 +7,7 @@ relies on /proc, POSIX signals, shebang scripts or a single-process lock model.
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -146,6 +147,8 @@ class WorkerRecoveryTests(unittest.TestCase):
                     return "queued", "Native queue accepted"
 
                 with (
+                    # Exercise recovery once the direct message is due.
+                    mock.patch("time.time", return_value=time.time() + 31),
                     mock.patch.object(notifications, "send", side_effect=send),
                     mock.patch.object(worker.stopping, "wait", side_effect=wait),
                     mock.patch.object(notifications.logging, "exception"),
