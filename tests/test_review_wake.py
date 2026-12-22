@@ -290,6 +290,57 @@ class MessageWakeTests(ReviewWakeFixture):
         self.assertEqual(self.wake_batch_count(actor), 0)
 
 
+class InvalidMessageTimeTests(ReviewWakeFixture):
+    def assert_delivered(self, kind, timestamp):
+        actor = self.members["code3"]
+        with self.store.transaction() as db:
+            changed = db.execute(
+                "UPDATE peer_messages SET created=? WHERE seq=("
+                "SELECT max(seq) FROM peer_messages WHERE team_id=? AND kind=?)",
+                (timestamp, self.team["id"], kind),
+            )
+            self.assertEqual(changed.rowcount, 1)
+        self.assertIsNotNone(self.outbox.reserve_notice(actor))
+        json.dumps(self.peers.inspect(self.root), allow_nan=False)
+        page = self.sync("code3")
+        self.assertIn(kind, [message["kind"] for message in page["messages"]])
+        json.dumps(page, allow_nan=False)
+        self.assertIsNone(self.outbox.reserve_notice(actor))
+        return page
+
+    def test_decision_still_arrives_with_a_bad_message_time(self):
+        proposal = self.decisions.propose(
+            self.members["agy1"], self.team["id"], "Plan", "Scope", ["agy2"], "vote"
+        )
+        self.sync("agy2")
+        self.decisions.respond(
+            self.members["agy2"], proposal["id"], proposal["revision"], "agree", "OK"
+        )
+        page = self.assert_delivered("decision", "bad-time")
+        self.assertEqual(page["decisions"][0]["state"], "agreed")
+
+    def test_membership_still_arrives_alongside_board_changes(self):
+        actor, team = self.members["agy1"], self.team["id"]
+        self.peers.update_member(actor, team, "agy1", 1, lane="Verify")
+        self.peers.board(actor, team, 0, "Checking", "Report")
+        page = self.assert_delivered("membership", "bad-time")
+        self.assertTrue(any("Checking" in line for line in page["since_last_ack"]))
+
+    def test_unreliable_scope_time_cannot_block_receipt_or_imply_staleness(self):
+        actor, team = self.members["agy1"], self.team["id"]
+        self.peers.update_member(actor, team, "agy1", 1, paths=["docs"])
+        page = self.assert_delivered("membership", b"no-time")
+        member = next(m for m in page["members"] if m["alias"] == "agy1")
+        self.assertFalse(member.get("stale_scope"))
+
+    def test_nonfinite_time_does_not_prevent_json_delivery(self):
+        self.peers.message(
+            self.members["agy1"], self.team["id"], "direct", "Read me", "d", ["code3"]
+        )
+        page = self.assert_delivered("direct", float("inf"))
+        self.assertIsNone(page["messages"][0]["created"])
+
+
 class ReviewWakeDebounceTests(ReviewWakeFixture):
     def test_8_75s_and_28_52s_peer_sync_suppresses_review_wake(self):
         reviewer = self.members["code3"]

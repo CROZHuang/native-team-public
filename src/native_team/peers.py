@@ -10,7 +10,12 @@ import unicodedata
 from . import checkouts
 from .schema import available, has_availability, has_sync_marks
 from .store import TeamError, checked, new_id
-from .availability import conserve_guidance, member_progress, read_availability
+from .availability import (
+    conserve_guidance,
+    member_progress,
+    message_time,
+    read_availability,
+)
 
 STALE_SCOPE_SECONDS = 86400
 MAX_SINCE_LAST_ACK_LINES = 10
@@ -165,9 +170,9 @@ def _scope_unchanged_since(db, team, member_id, current_paths):
             since = row["created"]
         else:
             break
-    if since is not None:
-        return since
-    return rows[0]["created"] if rows else team["created"]
+    if since is None:
+        since = rows[0]["created"] if rows else team["created"]
+    return message_time(since)
 
 
 def _since_last_ack(db, team, membership, roster):
@@ -246,7 +251,12 @@ def _since_last_ack(db, team, membership, roster):
         other_created = row["created"] if row["proposed_by"] != me else None
         candidates = [
             x
-            for x in (other_created, row["vote_at"], row["msg_at"], row["superseded_at"])
+            for x in (
+                other_created,
+                row["vote_at"],
+                message_time(row["msg_at"]),
+                row["superseded_at"],
+            )
             if x is not None
         ]
         if candidates and max(candidates) > last_ack:
@@ -274,11 +284,14 @@ def _since_last_ack(db, team, membership, roster):
         else (team["id"], me, last_ack, membership["acked_seq"])
     )
     for row in db.execute(member_query, member_args):
+        created = message_time(row["created"])
+        if created is None:
+            continue  # The inbox still delivers the message in sequence order.
         try:
             line = _format_member_change(db, team["id"], row)
         except Exception:  # noqa: BLE001
             line = _one_line(row["body"], 96)
-        events.append((row["created"], 3, line))
+        events.append((created, 3, line))
     for member in roster:
         if member["member_id"] == me:
             continue
@@ -978,6 +991,7 @@ class PeerStore:
                     (stamp, row["id"], actor),
                 )
                 row["received_at"] = row["received_at"] or stamp
+                row["created"] = message_time(row["created"])
             cursor = max([after, *(m["seq"] for m in messages)])
             db.execute(
                 "UPDATE peer_members SET seen_epoch=?,read_seq=max(read_seq,?) WHERE team_id=? AND member_id=?",
@@ -1021,6 +1035,8 @@ class PeerStore:
                     unchanged_since = _scope_unchanged_since(
                         db, team, member["member_id"], parsed_paths
                     )
+                    if unchanged_since is None:
+                        continue
                     age_seconds = max(0.0, stamp - unchanged_since)
                     if age_seconds > STALE_SCOPE_SECONDS:
                         member["stale_scope"] = True

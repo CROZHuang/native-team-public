@@ -6,7 +6,7 @@ import time
 from .quota_store import applicable
 from .schema import available, has_native_quota
 from .store import TeamError, new_id
-from .availability import read_availability
+from .availability import message_time, read_availability
 
 # Only ordinary updates can wait for the current conversation to read them.
 SELF_RECEIPT_SECONDS = 30.0
@@ -44,8 +44,8 @@ def _defer_peer_wake(db, actor, availability, legacy, peers, stamp):
     for row in peers:
         if conserve and row["kind"] == "milestone":
             continue  # Retain FYIs for the next actionable wake.
-        created = row["msg_created"]
-        if not isinstance(created, (int, float)):
+        created = message_time(row["msg_created"])
+        if created is None:
             return False
         # Each unread event has its own fixed deadline, even across teams and
         # restarts. Allow only the ~20 ms ordering adjustment by _after_latest_ack.
