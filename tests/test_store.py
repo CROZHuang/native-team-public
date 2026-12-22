@@ -401,7 +401,9 @@ class WorkControllerTests(unittest.TestCase):
         )["id"]
         syn = peers.sync(self.lead["id"], team)
         peers.acknowledge(self.lead["id"], team, syn["team"]["epoch"], syn["cursor"])
-        peers.message(self.adviser["id"], team, "direct", "first", "m1", ["lead"])
+        first = peers.message(
+            self.adviser["id"], team, "direct", "first", "m1", ["lead"]
+        )
         outbox = Outbox(self.store)
         original_result = outbox.notice_result
         stats = {"sends": 0, "writes": 0, "waits": 0}
@@ -425,6 +427,7 @@ class WorkControllerTests(unittest.TestCase):
                 dispatcher.stopping.set()
 
         with (
+            patch("time.time", return_value=first["created"] + 30),
             patch.object(notifications, "send", side_effect=fake_send),
             patch.object(dispatcher.stopping, "wait", side_effect=step_wait),
         ):
@@ -435,11 +438,18 @@ class WorkControllerTests(unittest.TestCase):
             self.assertEqual(
                 db.execute("SELECT state FROM wake_batches").fetchone()[0], "queued"
             )
-        # After receipt, the next message reserves and dispatches cleanly.
-        syn2 = peers.sync(self.lead["id"], team)
-        peers.acknowledge(self.lead["id"], team, syn2["team"]["epoch"], syn2["cursor"])
-        peers.message(self.adviser["id"], team, "direct", "second", "m2", ["lead"])
-        next_notice = outbox.reserve_notice(self.lead["id"])
+        # Receipt releases the old batch. The next direct gets its own window.
+        with patch("time.time", return_value=first["created"] + 35):
+            syn2 = peers.sync(self.lead["id"], team)
+            peers.acknowledge(
+                self.lead["id"], team, syn2["team"]["epoch"], syn2["cursor"]
+            )
+            second = peers.message(
+                self.adviser["id"], team, "direct", "second", "m2", ["lead"]
+            )
+            self.assertIsNone(outbox.reserve_notice(self.lead["id"]))
+        with patch("time.time", return_value=second["created"] + 30):
+            next_notice = outbox.reserve_notice(self.lead["id"])
         self.assertIsNotNone(next_notice)
 
 

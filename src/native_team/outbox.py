@@ -6,7 +6,54 @@ import time
 from .quota_store import applicable
 from .schema import available, has_native_quota
 from .store import TeamError, new_id
-from .availability import read_availability
+from .availability import message_time, read_availability
+
+# Only ordinary updates can wait for the current conversation to read them.
+SELF_RECEIPT_SECONDS = 30.0
+ORDINARY_MESSAGES = frozenset({"direct", "user_instruction", "milestone"})
+
+
+def _can_wait_for_receipt(db, actor, row):
+    """Keep urgent and unrecognized events immediate, independent of message text."""
+    if row["kind"] != "task":
+        return row["kind"] in ORDINARY_MESSAGES
+    # Resolve the exact event written by PeerTasks._record in this team.
+    key = row["request_key"]
+    if not isinstance(key, str) or not key.startswith("task:"):
+        return False
+    task_id, _, revision = key[5:].partition(":")
+    # Bind the revision as text. Unknown or noncanonical keys should wake normally,
+    # even if their revision would overflow a SQLite integer.
+    event = db.execute(
+        """SELECT h.revision FROM peer_task_history h
+           JOIN peer_tasks t ON t.id=h.task_id
+           WHERE h.task_id=? AND h.revision=? AND t.team_id=?
+             AND ((h.kind='review' AND t.reviewer=? AND t.reviewer_handoff_needed=0)
+               OR (h.kind='accept' AND t.state='accepted' AND t.revision=h.revision
+                   AND ? IN (t.owner, t.created_by)))""",
+        (task_id, revision, row["team_id"], actor, actor),
+    ).fetchone()
+    return event is not None and str(event["revision"]) == revision
+
+
+def _defer_peer_wake(db, actor, availability, legacy, peers, stamp):
+    """Apply the same eligibility rules before and inside the reservation transaction."""
+    if legacy:
+        return False
+    conserve = availability["posture"] == "conserve"
+    for row in peers:
+        if conserve and row["kind"] == "milestone":
+            continue  # Retain FYIs for the next actionable wake.
+        created = message_time(row["msg_created"])
+        if created is None:
+            return False
+        # Each unread event has its own fixed deadline, even across teams and
+        # restarts. Allow only the ~20 ms ordering adjustment by _after_latest_ack.
+        if not -0.021 <= stamp - created < SELF_RECEIPT_SECONDS:
+            return False
+        if not _can_wait_for_receipt(db, actor, row):
+            return False
+    return True
 
 
 def _codex_reset_still_ahead(db, actor, availability, stamp):
@@ -76,9 +123,10 @@ class Outbox:
     def reserve_notice(self, actor):
         with self.store.readonly() as db:
             modern = available(db)
-            availability = read_availability(db, actor)
+            stamp = time.time()
+            availability = read_availability(db, actor, now=stamp)
             if availability["held"] or _codex_reset_still_ahead(
-                db, actor, availability, time.time()
+                db, actor, availability, stamp
             ):
                 return None
             if modern:
@@ -90,7 +138,7 @@ class Outbox:
                     )
                 ]
                 peer_rows = db.execute(
-                    "SELECT d.state,msg.kind FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient JOIN peer_teams t ON t.id=msg.team_id WHERE d.recipient=? AND d.received_at IS NULL AND p.state='active' AND (t.state='active' OR msg.kind='lifecycle') AND d.state IN ('pending','sending','queued','queued_warning','uncertain')",
+                    "SELECT d.state,msg.kind,msg.team_id,msg.request_key,msg.created AS msg_created FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient JOIN peer_teams t ON t.id=msg.team_id WHERE d.recipient=? AND d.received_at IS NULL AND p.state='active' AND (t.state='active' OR msg.kind='lifecycle') AND d.state IN ('pending','sending','queued','queued_warning','uncertain')",
                     (actor,),
                 ).fetchall()
                 if not legacy_states and not peer_rows:
@@ -99,10 +147,8 @@ class Outbox:
                     r["state"] != "pending" for r in peer_rows
                 ):
                     return None
-                if (
-                    availability["posture"] == "conserve"
-                    and not legacy_states
-                    and not any(r["kind"] != "milestone" for r in peer_rows)
+                if _defer_peer_wake(
+                    db, actor, availability, legacy_states, peer_rows, stamp
                 ):
                     return None
             else:
@@ -115,11 +161,13 @@ class Outbox:
             return self.store.reserve_notice(actor)
         with self.store.transaction() as db:
             member = self.store.member(db, actor, "codex")
-            # Recheck under the same writer transaction that reserves the send. A cooldown
-            # arriving between inspections must not allow a new native notification.
-            availability = read_availability(db, actor)
+            # Recheck under the same writer transaction that reserves the send. A cooldown,
+            # peer_sync receipt, or change in the oldest unread event between inspections
+            # must be decided atomically before inserting a wake batch.
+            stamp = time.time()
+            availability = read_availability(db, actor, now=stamp)
             if availability["held"] or _codex_reset_still_ahead(
-                db, actor, availability, time.time()
+                db, actor, availability, stamp
             ):
                 return None
             # An accepted or uncertain native enqueue may still wake the same conversation.
@@ -129,17 +177,13 @@ class Outbox:
                 (actor,),
             ).fetchall()
             peers = db.execute(
-                "SELECT d.*,msg.kind FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient JOIN peer_teams t ON t.id=msg.team_id WHERE d.recipient=? AND d.received_at IS NULL AND p.state='active' AND (t.state='active' OR msg.kind='lifecycle') AND d.state IN ('pending','sending','queued','queued_warning','uncertain') ORDER BY msg.seq",
+                "SELECT d.*,msg.kind,msg.team_id,msg.request_key,msg.created AS msg_created FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient JOIN peer_teams t ON t.id=msg.team_id WHERE d.recipient=? AND d.received_at IS NULL AND p.state='active' AND (t.state='active' OR msg.kind='lifecycle') AND d.state IN ('pending','sending','queued','queued_warning','uncertain') ORDER BY msg.seq",
                 (actor,),
             ).fetchall()
             if any(row["state"] != "pending" for row in [*legacy, *peers]):
                 return None
-            # Defer FYI milestones only. Keep all task/review transitions, membership,
-            # decisions, user steering and blockers; include retained FYIs on the next wake.
-            if (
-                availability["posture"] == "conserve"
-                and not legacy
-                and not any(row["kind"] != "milestone" for row in peers)
+            if _defer_peer_wake(
+                db, actor, availability, legacy, peers, stamp
             ):
                 return None
             items = [("legacy", row["id"]) for row in legacy[:200]] + [
@@ -147,7 +191,7 @@ class Outbox:
             ]
             if not items:
                 return None
-            identity, stamp = new_id(), time.time()
+            identity = new_id()
             db.execute(
                 "INSERT INTO wake_batches(id,recipient,state,created,updated) VALUES(?,?,'sending',?,?)",
                 (identity, actor, stamp, stamp),

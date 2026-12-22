@@ -253,11 +253,18 @@ def describe_observations(value):
     return lines
 
 
+def message_time(value):
+    """An unread item remains deliverable even if its time cannot be used or sent as JSON."""
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
 def member_progress(db, team, actor, *, now=None):
     """Keep unread messages distinct from tasks awaiting an action after being read."""
     stamp = time.time() if now is None else now
     messages = db.execute(
-        "SELECT count(*),min(m.created) FROM peer_deliveries d JOIN peer_messages m ON m.id=d.message_id "
+        # A malformed timestamp cannot tell us the age, but the unread item still counts.
+        "SELECT count(*),min(CASE WHEN typeof(m.created) IN ('integer','real') THEN m.created END) "
+        "FROM peer_deliveries d JOIN peer_messages m ON m.id=d.message_id "
         "WHERE m.team_id=? AND d.recipient=? AND d.received_at IS NULL AND m.kind IN ('direct','handoff','blocker','user_instruction','lifecycle','quota')",
         (team, actor),
     ).fetchone()
@@ -267,14 +274,15 @@ def member_progress(db, team, actor, *, now=None):
     ).fetchone()
     from .quota_store import native_member_view
 
+    message_since = message_time(messages[1])
     return {
         "availability": read_availability(db, actor, now=stamp),
         "native_quota": native_member_view(db, actor, now=stamp),
         "waiting": {
             "unreceived_messages": messages[0],
-            "message_since": messages[1],
-            "message_age_seconds": max(0, stamp - messages[1])
-            if messages[1] is not None
+            "message_since": message_since,
+            "message_age_seconds": max(0, stamp - message_since)
+            if message_since is not None
             else None,
             "pending_tasks": tasks[0],
             "task_since": tasks[1],
