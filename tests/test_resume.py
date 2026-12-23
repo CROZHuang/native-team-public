@@ -2273,7 +2273,7 @@ class ResumeFeatureTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX PTY delayed resume runs on Linux/macOS")
     def test_posix_pty_user_takeover_and_readiness_gates(self):
-        def _make_raw_fake_cli(script_name, result_file, log_lines, *, wait_seconds=0.85, trigger_file=None, trigger_after_bytes=None):
+        def _make_raw_fake_cli(script_name, result_file, log_lines, *, wait_seconds=0.85, trigger_file=None, trigger_after_bytes=None, until_enter=False):
             path = self.root / script_name
             path.write_text(
                 "\n".join(
@@ -2304,6 +2304,8 @@ class ResumeFeatureTests(unittest.TestCase):
                         "            if not chunk:",
                         "                break",
                         "            buf.extend(chunk)",
+                        f"            if {until_enter!r} and b'\\r' in chunk:",
+                        "                break",
                         "            if trigger_path and (not triggered) and trigger_needle and trigger_needle in buf:",
                         "                pathlib.Path(trigger_path).write_text('go', encoding='utf-8')",
                         "                triggered = True",
@@ -2343,7 +2345,11 @@ class ResumeFeatureTests(unittest.TestCase):
         # Case 1: Complete terminal replies (including split OSC) BEFORE send time still allow normal resume
         r1 = self.root / "pty-term-report.json"
         t1 = self.root / "trig-term-report"
-        c1 = _make_raw_fake_cli("fake-term-report.py", r1, ready_log, wait_seconds=1.15, trigger_file=t1)
+        # Text and Enter arrive in separate writes. Wait for the actual submit
+        # event on a slow runner. Takeover cases still observe the full interval.
+        c1 = _make_raw_fake_cli(
+            "fake-term-report.py", r1, ready_log, wait_seconds=3.0, trigger_file=t1, until_enter=True
+        )
         rc1, _, _, _ = self._run_posix_pty_case(
             "term-report",
             c1,
