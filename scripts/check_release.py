@@ -291,16 +291,33 @@ def main():
         check_workbench(command, root, env)
         module = [str(python), "-m", "native_team", "--state", str(root / "研究 #100%")]
         check_update(command, module, root / "研究 #100%", wheel, root, env)
-        # Only the fixture modules are importable from cwd. Native Team is installed in the venv.
-        tests = subprocess.run(
-            [python, "-B", "-m", "unittest", "-v", *PORTABLE_TESTS],
-            cwd=ROOT / "tests", env=env, timeout=450, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-        )
-        print(tests.stderr, file=sys.stderr, flush=True)
-        if tests.returncode:
-            raise RuntimeError(f"Portable tests failed: {failure_summary(tests.stderr) or 'see the log'}")
+        run_portable_tests(python, env, windows)
     print("Installed-wheel compatibility checks passed.", flush=True)
+
+
+def run_portable_tests(python, env, windows):
+    # Windows process and filesystem tests can exhaust one 450s budget.
+    # Keep the same order and per-process limit. Never retry a failing group.
+    groups = (PORTABLE_TESTS,)
+    if windows:
+        split = PORTABLE_TESTS.index("test_update")
+        groups = (PORTABLE_TESTS[:split], PORTABLE_TESTS[split:])
+    for modules in groups:
+        print(f"Testing {modules[0]} through {modules[-1]}", flush=True)
+        # A pipe can hide all progress on timeout. Keep the last test name even
+        # if a child hangs. Only the fixtures are importable from the test cwd.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+            try:
+                tests = subprocess.run(
+                    [python, "-B", "-m", "unittest", "-v", *modules],
+                    cwd=ROOT / "tests", env=env, timeout=450, stderr=log,
+                )
+            finally:
+                log.seek(0)
+                output = log.read()
+                print(output, file=sys.stderr, flush=True)
+        if tests.returncode:
+            raise RuntimeError(f"Portable tests failed: {failure_summary(output) or 'see the log'}")
 
 
 def failure_summary(stderr):
