@@ -108,6 +108,7 @@ class Dispatcher:
                         "Native Team dispatcher stopped during recovery; inspect local state"
                     )
                     return
+            reserved = None
             pending_result = None
             while not self.stopping.is_set():
                 try:
@@ -115,13 +116,19 @@ class Dispatcher:
                         self.store.notice_result(*pending_result)
                         pending_result = None
                     else:
-                        self.store.watch_work(self.actor)
-                        notice = self.store.reserve_notice(self.actor)
-                        if notice:
-                            state, detail = send(self.executable, notice)
-                            pending_result = (notice["id"], state, detail)
-                            self.store.notice_result(*pending_result)
-                            pending_result = None
+                        if reserved is None:
+                            self.store.watch_work(self.actor)
+                            reserved = self.store.reserve_notice(self.actor)
+                        if reserved is not None:
+                            # A lock during confirmation can retry this reservation.
+                            # Once handed to the CLI only the result may be retried.
+                            ready = self.store.confirm_notice(self.actor, reserved)
+                            notice, reserved = reserved, None
+                            if ready:
+                                state, detail = send(self.executable, notice)
+                                pending_result = (notice["id"], state, detail)
+                                self.store.notice_result(*pending_result)
+                                pending_result = None
                     lock_failures = 0
                 except Exception as error:
                     if is_transient_sqlite_lock(error) and lock_failures < 10:
@@ -137,8 +144,16 @@ class Dispatcher:
                     logging.exception(
                         "Native Team dispatcher stopped after an internal error; inspect local state"
                     )
-                    return
+                    break
                 self.stopping.wait(1)
+            if reserved is not None:
+                # Shutdown during SQLite backoff, before the CLI was ever called.
+                try:
+                    self.store.confirm_notice(self.actor, reserved, cancel=True)
+                except Exception:
+                    logging.warning(
+                        "Cannot release unsent reservation; inspect before retrying"
+                    )
             if pending_result is not None:
                 try:
                     self.store.notice_result(*pending_result)

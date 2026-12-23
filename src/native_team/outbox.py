@@ -10,7 +10,69 @@ from .availability import message_time, read_availability
 
 # Only ordinary updates can wait for the current conversation to read them.
 SELF_RECEIPT_SECONDS = 30.0
+EXCHANGE_LOOKBACK = 300.0
+EXCHANGE_RECEIPT_SECONDS = 210.0
 ORDINARY_MESSAGES = frozenset({"direct", "user_instruction", "milestone"})
+
+
+def _recent_exchange(db, actor, row, created):
+    """Evidence preceding this event, never a guess from a client's last contact."""
+    earliest = created - EXCHANGE_LOOKBACK
+    if row["kind"] == "direct":
+        # Both the earlier send and its receipt have to precede this reply.
+        # A later message, receipt or restart cannot renew the opportunity.
+        return (
+            db.execute(
+                """SELECT 1 FROM peer_messages m
+               JOIN peer_deliveries d ON d.message_id=m.id
+               WHERE m.team_id=? AND m.sender=? AND d.recipient=?
+                 AND m.kind IN ('direct','user_instruction','handoff','proposal')
+                 AND m.seq<? AND m.created BETWEEN ? AND ?
+                 AND d.received_at BETWEEN m.created AND ?
+               LIMIT 1""",
+                (
+                    row["team_id"],
+                    actor,
+                    row["sender"],
+                    row["seq"],
+                    earliest,
+                    created,
+                    created,
+                ),
+            ).fetchone()
+            is not None
+        )
+    if row["kind"] != "decision":
+        return False
+    key = row["request_key"]
+    if not isinstance(key, str) or not key.startswith("decision:"):
+        return False
+    identity, _, revision = key[9:].partition(":")
+    # Only the proposer who already voted can wait for the final agreement.
+    # The precise key excludes objections on earlier revisions of this proposal.
+    return (
+        db.execute(
+            """SELECT 1 FROM peer_decisions p
+           JOIN peer_votes v ON v.decision_id=p.id AND v.member_id=p.proposed_by
+           JOIN peer_votes final ON final.decision_id=p.id AND final.member_id=?
+           WHERE p.id=? AND p.team_id=? AND p.proposed_by=? AND p.state='agreed'
+             AND CAST(p.revision AS TEXT)=? AND v.response='agree' AND final.response='agree'
+             AND p.created BETWEEN ? AND ? AND v.updated BETWEEN p.created AND ?
+             AND final.updated BETWEEN v.updated AND ?""",
+            (
+                row["sender"],
+                identity,
+                row["team_id"],
+                actor,
+                revision,
+                earliest,
+                created,
+                created,
+                created,
+            ),
+        ).fetchone()
+        is not None
+    )
 
 
 def _can_wait_for_receipt(db, actor, row):
@@ -49,9 +111,12 @@ def _defer_peer_wake(db, actor, availability, legacy, peers, stamp):
             return False
         # Each unread event has its own fixed deadline, even across teams and
         # restarts. Allow only the ~20 ms ordering adjustment by _after_latest_ack.
-        if not -0.021 <= stamp - created < SELF_RECEIPT_SECONDS:
+        age = stamp - created
+        if not -0.021 <= age < EXCHANGE_RECEIPT_SECONDS:
             return False
-        if not _can_wait_for_receipt(db, actor, row):
+        if age < SELF_RECEIPT_SECONDS and _can_wait_for_receipt(db, actor, row):
+            continue
+        if not _recent_exchange(db, actor, row, created):
             return False
     return True
 
@@ -83,7 +148,9 @@ def _codex_reset_still_ahead(db, actor, availability, stamp):
         return False
     ordinary_blocked = meta.get("ordinary_allowed") is False
     for window in meta.get("windows", []):
-        if not isinstance(window, dict) or not applicable(window, "codex", own["model"]):
+        if not isinstance(window, dict) or not applicable(
+            window, "codex", own["model"]
+        ):
             continue
         reset = window.get("resets_at")
         exhausted = (
@@ -120,75 +187,62 @@ class Outbox:
     def watch_work(self, actor):
         self.store.watch_work(actor)
 
+    @staticmethod
+    def _eligible(db, actor, stamp, reserved=frozenset()):
+        """One eligibility policy for inspection, reservation and the last pre-send check."""
+        availability = read_availability(db, actor, now=stamp)
+        if availability["held"] or _codex_reset_still_ahead(
+            db, actor, availability, stamp
+        ):
+            return []
+        legacy = db.execute(
+            """SELECT n.id,n.state FROM notices n JOIN work w ON w.id=n.work_id
+               WHERE n.recipient=? AND n.received_at IS NULL AND w.state='active'
+                 AND n.state IN ('pending','sending','queued','queued_warning','uncertain')
+               ORDER BY n.created""",
+            (actor,),
+        ).fetchall()
+        modern = available(db)
+        peers = []
+        if modern:
+            peers = db.execute(
+                """SELECT d.id,d.state,msg.kind,msg.team_id,msg.request_key,msg.seq,msg.sender,
+                          msg.created AS msg_created
+                   FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id
+                   JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient
+                   JOIN peer_teams t ON t.id=msg.team_id
+                   WHERE d.recipient=? AND d.received_at IS NULL AND p.state='active'
+                     AND (t.state='active' OR msg.kind='lifecycle')
+                     AND d.state IN ('pending','sending','queued','queued_warning','uncertain')
+                   ORDER BY msg.seq""",
+                (actor,),
+            ).fetchall()
+        # A previous enqueue might still arrive. Only our own unsent reservation
+        # may take part in the final check. All other in-flight attempts block it.
+        items = []
+        for origin, rows in (("legacy", legacy), ("peer", peers)):
+            for index, row in enumerate(rows):
+                item = (origin, row["id"])
+                if row["state"] != ("sending" if item in reserved else "pending"):
+                    return []
+                if index < 200:
+                    items.append(item)
+        # Evaluate urgency over the entire inbox, even beyond the batch limit.
+        if not items or _defer_peer_wake(db, actor, availability, legacy, peers, stamp):
+            return []
+        return items
+
     def reserve_notice(self, actor):
         with self.store.readonly() as db:
             modern = available(db)
-            stamp = time.time()
-            availability = read_availability(db, actor, now=stamp)
-            if availability["held"] or _codex_reset_still_ahead(
-                db, actor, availability, stamp
-            ):
+            if not self._eligible(db, actor, time.time()):
                 return None
-            if modern:
-                legacy_states = [
-                    row[0]
-                    for row in db.execute(
-                        "SELECT n.state FROM notices n JOIN work w ON w.id=n.work_id WHERE n.recipient=? AND n.received_at IS NULL AND w.state='active' AND n.state IN ('pending','sending','queued','queued_warning','uncertain')",
-                        (actor,),
-                    )
-                ]
-                peer_rows = db.execute(
-                    "SELECT d.state,msg.kind,msg.team_id,msg.request_key,msg.created AS msg_created FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient JOIN peer_teams t ON t.id=msg.team_id WHERE d.recipient=? AND d.received_at IS NULL AND p.state='active' AND (t.state='active' OR msg.kind='lifecycle') AND d.state IN ('pending','sending','queued','queued_warning','uncertain')",
-                    (actor,),
-                ).fetchall()
-                if not legacy_states and not peer_rows:
-                    return None
-                if any(s != "pending" for s in legacy_states) or any(
-                    r["state"] != "pending" for r in peer_rows
-                ):
-                    return None
-                if _defer_peer_wake(
-                    db, actor, availability, legacy_states, peer_rows, stamp
-                ):
-                    return None
-            else:
-                if not db.execute(
-                    "SELECT 1 FROM notices n JOIN work w ON w.id=n.work_id WHERE n.recipient=? AND n.state='pending' AND n.received_at IS NULL AND w.state='active' LIMIT 1",
-                    (actor,),
-                ).fetchone():
-                    return None
         if not modern:
             return self.store.reserve_notice(actor)
         with self.store.transaction() as db:
             member = self.store.member(db, actor, "codex")
-            # Recheck under the same writer transaction that reserves the send. A cooldown,
-            # peer_sync receipt, or change in the oldest unread event between inspections
-            # must be decided atomically before inserting a wake batch.
             stamp = time.time()
-            availability = read_availability(db, actor, now=stamp)
-            if availability["held"] or _codex_reset_still_ahead(
-                db, actor, availability, stamp
-            ):
-                return None
-            # An accepted or uncertain native enqueue may still wake the same conversation.
-            # New messages remain durable but do not produce a storm while receipt is unknown.
-            legacy = db.execute(
-                "SELECT n.* FROM notices n JOIN work w ON w.id=n.work_id WHERE n.recipient=? AND n.received_at IS NULL AND w.state='active' AND n.state IN ('pending','sending','queued','queued_warning','uncertain') ORDER BY n.created",
-                (actor,),
-            ).fetchall()
-            peers = db.execute(
-                "SELECT d.*,msg.kind,msg.team_id,msg.request_key,msg.created AS msg_created FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient JOIN peer_teams t ON t.id=msg.team_id WHERE d.recipient=? AND d.received_at IS NULL AND p.state='active' AND (t.state='active' OR msg.kind='lifecycle') AND d.state IN ('pending','sending','queued','queued_warning','uncertain') ORDER BY msg.seq",
-                (actor,),
-            ).fetchall()
-            if any(row["state"] != "pending" for row in [*legacy, *peers]):
-                return None
-            if _defer_peer_wake(
-                db, actor, availability, legacy, peers, stamp
-            ):
-                return None
-            items = [("legacy", row["id"]) for row in legacy[:200]] + [
-                ("peer", row["id"]) for row in peers[:200]
-            ]
+            items = self._eligible(db, actor, stamp)
             if not items:
                 return None
             identity = new_id()
@@ -207,6 +261,53 @@ class Outbox:
                 )
             return {"id": identity, "native_id": member["native_id"]}
 
+    def confirm_notice(self, actor, notice, *, cancel=False):
+        """Called only by the sender holding the recipient lock, before native I/O."""
+        identity = notice["id"]
+        with self.store.transaction() as db:
+            # A pre-migration reservation is a single legacy notice, not a batch.
+            single = "work_id" in notice
+            if single:
+                reserved = {("legacy", identity)}
+            else:
+                reserved = {
+                    (row["origin"], row["item_id"])
+                    for row in db.execute(
+                        """SELECT i.origin,i.item_id FROM wake_items i
+                           JOIN wake_batches b ON b.id=i.batch_id
+                           WHERE b.id=? AND b.recipient=? AND b.state='sending'""",
+                        (identity, actor),
+                    )
+                }
+                if not reserved:
+                    return False
+            stamp = time.time()
+            eligible = [] if cancel else self._eligible(db, actor, stamp, reserved)
+            keep = reserved.intersection(eligible)
+            # An urgent item may have been read, leaving a routine item with
+            # time still on its clock. Release only proven-unsent rows.
+            for origin, item in reserved - keep:
+                table = "notices" if origin == "legacy" else "peer_deliveries"
+                # Closing a legacy work item normally suppresses its pending notices.
+                # It may have closed just after this item changed to sending.
+                pending = "received_at IS NULL"
+                if origin == "legacy":
+                    pending += " AND work_id IN (SELECT id FROM work WHERE state NOT IN ('cancelled','done'))"
+                db.execute(
+                    f"""UPDATE {table}
+                        SET state=CASE WHEN {pending} THEN 'pending' ELSE 'suppressed' END
+                        WHERE id=? AND recipient=? AND state='sending'""",
+                    (item, actor),
+                )
+            if not keep and not single:
+                db.execute(
+                    """UPDATE wake_batches SET state='suppressed',updated=?,
+                       detail='No eligible items at native handoff'
+                       WHERE id=? AND state='sending'""",
+                    (stamp, identity),
+                )
+            return bool(keep)
+
     def notice_result(self, notice_id, state, detail):
         if state not in {"queued", "queued_warning", "uncertain", "failed"}:
             raise TeamError("Unsupported notification result")
@@ -219,10 +320,12 @@ class Outbox:
                 else None
             )
             if batch:
-                db.execute(
+                updated = db.execute(
                     "UPDATE wake_batches SET state=?,detail=?,updated=? WHERE id=? AND state='sending'",
                     (state, detail, time.time(), notice_id),
                 )
+                if not updated.rowcount:
+                    return
                 for item in db.execute(
                     "SELECT * FROM wake_items WHERE batch_id=?", (notice_id,)
                 ):

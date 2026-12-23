@@ -176,20 +176,35 @@ In each chosen conversation, call `team_join` with an alias and the same absolut
 
 Once the sessions have joined, one peer calls `peer_team` with the participating aliases. Peers use `team_state`, `peer_sync` and `peer_ack` to receive shared context. They can send a `peer_message`, assign a task with `peer_task_create`, and record the review separately from receipt. `peer_sync` also returns `since_last_ack`: up to ten one-line changes by other peers (boards, task transitions, decisions, member changes) since the snapshot the member last acknowledged. A `stale_scope` hint names members whose declared paths have not changed for 24 hours while they own no open task. `peer_task_report` accepts an optional `unverified` list of up to 16 short items, which the reviewer sees with the task. An executor reports once per claim. `blocked=True` means only that the work could not be done (no access, missing input, out of quota); finished work whose result is bad news, such as failing tests, is a normal report with the findings in `result`, so the reviewer can tell "could not do it" from "did it, and here is what is wrong". An idle agy or Claude session can arm its own read-only `native-team wait --project … --alias … --mode actionable`. Work arriving while a client is closed remains available when it reconnects.
 
-In a flat team, a Codex recipient can read ordinary messages immediately with
-`peer_sync`. The monitor waits up to 30 seconds before waking Codex for a
-`direct`, `user_instruction`, routine `milestone`, task report to its reviewer
-or acceptance notice to its owner or creator. Each unread delivery keeps its
-original deadline across restarts. Reading a page removes only those messages
-from consideration. The first deadline across teams triggers one combined
-wake on the next eligible monitor pass.
+In a flat team a Codex member can use `peer_sync` as soon as a message arrives.
+The monitor normally allows 30 seconds for a `direct`, `user_instruction`,
+routine `milestone`, task report to its reviewer or acceptance notice to its
+owner or creator.
 
-For urgent stops or changes of direction, send a `blocker` or a targeted
-`handoff`. Both bypass the delay, as do assignments, revisions, escalations,
-cancellations, membership changes and decisions. Message text never determines
-urgency. Quota holds and inactive membership still apply. In conserve mode,
-milestones alone wait for other work. A wake already reserved for the native
-queue can still arrive after the message has been read.
+Two narrow cases allow up to 210 seconds for the recipient to read the update.
+
+- A `direct` arrives after its sender received a direct message, handoff,
+  proposal or shared user instruction from this recipient in the same team.
+  The earlier message must have been sent within the preceding five minutes.
+- The recipient proposed a decision within the preceding five minutes,
+  voted in favor, and is receiving the final agreement for that revision.
+
+These checks use recorded events. They cannot prove the recipient is still
+working. An idle recipient may wait the full 210 seconds in these cases.
+Each deadline runs from the incoming message's creation. New traffic and
+monitor restarts cannot extend it. The first due item across teams triggers
+one combined wake on the next eligible monitor pass.
+
+Use a `blocker` or targeted `handoff` for urgent requests. Assignments,
+revisions, escalations, cancellations, membership changes, proposals,
+disputes and unrecognized events also bypass both delays. Quota holds and
+inactive membership still apply. In conserve mode, milestones alone wait for
+other work.
+
+The monitor rechecks eligibility immediately before calling Codex. Only the
+pages actually read become silent. Unread work keeps its deadline through a
+pause. A receipt after that last check can still race with the native queue.
+Native Team cannot recall a wake already handed to Codex.
 
 DeepSeek Harness connects through a session plugin, not through its general MCP settings. `dsh web` shares one MCP connection between all conversations of a profile and does not tell the server which conversation is calling, so a server added there would let every conversation of that profile act as the member that joined. Native Team therefore refuses a `--client dsh` join that the plugin did not start. Follow the [setup guide](integrations/dsh/README.md): use a dedicated dsh profile, record the one approved conversation in a private `dsh-bindings.json` in the state directory, and load `integrations/dsh/session.mjs`, which starts `native-team mcp --client dsh` for that conversation only. The binding needs that conversation's session ID: in DSH 0.3.0-rc.2 the conversation title menu offers Copy Session ID. Save `dsh-bindings.json` as UTF-8 without a byte order mark. A new conversation, a fork or a subagent gets no Native Team tools. Use the plugin from the same checkout or archive you installed. If `native-team version` shows a commit, match it. If it says unknown and the original source is unavailable, reinstall both from one known revision. `native-team update` does not copy the plugin. The plugin was tested with DSH 0.3.0-rc.2 and Node 22 on Linux, and the compatibility workflow checks only the server side of this boundary; the two local checks in the guide need the Python environment at `.venv/bin` in the repository root. It separates conversations inside the client; it does not protect against other programs running under the same OS account. In this release DeepSeek Harness reads its inbox by hand: there is no background wait or recovery watch, so it runs `peer_sync` at the start of each turn and teammates wait for that turn. Native Team collects no quota reading for it (its posture stays unknown, and a manual pause still works), shows a model only when one is verified, and `native-team resume` never launches it. The installer does not write any DeepSeek Harness settings.
 
