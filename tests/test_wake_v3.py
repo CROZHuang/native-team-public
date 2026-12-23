@@ -1,11 +1,58 @@
 """Portable end-to-end checks for receipt opportunities and the native send boundary."""
 
 import sqlite3
+import unittest
+import uuid
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from native_team import notifications
 from native_team.outbox import Outbox
+from native_team.schema import available
+from native_team.store import Store
 from test_review_wake import ReviewWakeFixture
+
+
+class LegacyNoticeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.store = Store(root / "legacy")
+        self.outbox = Outbox(self.store)
+        self.actor = self.store.join("codex", "worker", root, str(uuid.uuid4()))["id"]
+        self.peer = self.store.join("agy", "peer", root)["id"]
+        self.work = self.store.start(self.actor, "Review", "Evidence", "Next", "work")
+        with self.store.readonly() as db:
+            self.assertFalse(available(db))
+
+    def reserve_report(self, key):
+        task = self.store.assign(
+            self.actor, self.work["id"], "peer", "Check", "Report", key
+        )
+        claim = self.store.take(self.peer)
+        self.store.report(self.peer, task["id"], claim["revision"], "Done", "Observed")
+        notice = self.outbox.reserve_notice(self.actor)
+        self.assertIsNotNone(notice)
+        self.assertEqual(notice["assignment_id"], task["id"])
+        return notice
+
+    def test_two_distinct_unmigrated_reports_keep_independent_wakes(self):
+        for key in ("first", "second"):
+            notice = self.reserve_report(key)
+            self.assertTrue(self.outbox.confirm_notice(self.actor, notice))
+            self.outbox.notice_result(notice["id"], "queued", "Accepted")
+        self.assertIsNone(self.outbox.reserve_notice(self.actor))
+
+    def test_unmigrated_report_read_before_send_is_suppressed(self):
+        notice = self.reserve_report("read")
+        self.store.receive(self.actor)
+        self.assertFalse(self.outbox.confirm_notice(self.actor, notice))
+        self.assertEqual(
+            self.store.status(self.actor)["notifications"][0]["state"], "suppressed"
+        )
+        self.assertIsNone(self.outbox.reserve_notice(self.actor))
 
 
 class ConversationTests(ReviewWakeFixture):
@@ -101,6 +148,28 @@ class ConversationTests(ReviewWakeFixture):
                 "UPDATE peer_messages SET request_key=request_key || '0' WHERE kind='decision'"
             )
         self.assertIsNotNone(self.reserve_at(self.actor, 1252))
+
+    def test_same_title_no_vote_on_this_proposal_wakes_immediately(self):
+        with patch("time.time", return_value=1000.0):
+            first = self.decisions.propose(
+                self.actor, self.team["id"], "Plan", "One", ["code3", "agy1"], "first"
+            )
+            other = self.decisions.propose(
+                self.actor, self.team["id"], "Plan", "Two", ["agy1"], "second"
+            )
+            self.sync("agy1")
+        with patch("time.time", return_value=1010.0):
+            self.decisions.respond(self.actor, first["id"], 1, "agree", "First only")
+        with patch("time.time", return_value=1020.0):
+            self.decisions.respond(
+                self.members["agy1"], other["id"], 1, "agree", "Second"
+            )
+        self.assertIsNotNone(self.reserve_at(self.actor, 1020.0))
+
+    def test_handoff_read_before_reply_includes_five_minute_boundary(self):
+        self.exchange(kind="handoff", delay=300.0)
+        self.assertIsNone(self.reserve_at(self.actor, 1509.999))
+        self.assertIsNotNone(self.reserve_at(self.actor, 1510.0))
 
     def test_steady_traffic_and_restart_cannot_push_the_first_deadline(self):
         self.exchange()

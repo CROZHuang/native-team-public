@@ -202,11 +202,17 @@ class Outbox:
                ORDER BY n.created""",
             (actor,),
         ).fetchall()
-        modern = available(db)
-        peers = []
-        if modern:
-            peers = db.execute(
-                """SELECT d.id,d.state,msg.kind,msg.team_id,msg.request_key,msg.seq,msg.sender,
+        if not available(db):
+            # Before migration each legacy report has its own queue entry.
+            # Another report awaiting receipt must not block this one.
+            return [
+                ("legacy", row["id"])
+                for row in legacy
+                if row["state"] == "pending"
+                or (row["state"] == "sending" and ("legacy", row["id"]) in reserved)
+            ]
+        peers = db.execute(
+            """SELECT d.id,d.state,msg.kind,msg.team_id,msg.request_key,msg.seq,msg.sender,
                           msg.created AS msg_created
                    FROM peer_deliveries d JOIN peer_messages msg ON msg.id=d.message_id
                    JOIN peer_members p ON p.team_id=msg.team_id AND p.member_id=d.recipient
@@ -215,8 +221,8 @@ class Outbox:
                      AND (t.state='active' OR msg.kind='lifecycle')
                      AND d.state IN ('pending','sending','queued','queued_warning','uncertain')
                    ORDER BY msg.seq""",
-                (actor,),
-            ).fetchall()
+            (actor,),
+        ).fetchall()
         # A previous enqueue might still arrive. Only our own unsent reservation
         # may take part in the final check. All other in-flight attempts block it.
         items = []
